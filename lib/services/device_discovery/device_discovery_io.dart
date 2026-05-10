@@ -1,0 +1,283 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'discovered_device.dart';
+
+class _NetworkCandidate {
+  const _NetworkCandidate({required this.interfaceName, required this.address});
+
+  final String interfaceName;
+  final String address;
+}
+
+class DeviceDiscoveryService {
+  static const discoveryPort = 53317;
+  static const serverPort = 53318;
+
+  final _controller = StreamController<DiscoveredDevice>.broadcast();
+  final _deviceId =
+      'airlink-${DateTime.now().microsecondsSinceEpoch.toRadixString(16)}';
+
+  RawDatagramSocket? _sender;
+  RawDatagramSocket? _receiver;
+  Timer? _timer;
+  DiscoverySnapshot? _snapshot;
+
+  Stream<DiscoveredDevice> get devices => _controller.stream;
+
+  Future<DiscoverySnapshot> start() async {
+    _snapshot = await _buildSnapshot();
+    await _openSockets();
+    await announceNow();
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 2), (_) => announceNow());
+    return _snapshot!;
+  }
+
+  Future<DiscoverySnapshot> refresh() async {
+    _snapshot = await _buildSnapshot();
+    await announceNow();
+    return _snapshot!;
+  }
+
+  Future<void> announceNow() async {
+    final snapshot = _snapshot ?? await _buildSnapshot();
+    _snapshot = snapshot;
+
+    final payload = jsonEncode({
+      'type': 'device_announce',
+      'protocolVersion': 1,
+      'deviceId': snapshot.localDeviceId,
+      'deviceName': snapshot.localDeviceName,
+      'deviceType': _deviceTypeToWire(snapshot.localDeviceType),
+      'port': serverPort,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    });
+    final data = utf8.encode(payload);
+    _sender?.send(data, InternetAddress('255.255.255.255'), discoveryPort);
+
+    final subnet = _subnetBroadcast(snapshot.localIp);
+    if (subnet != null) {
+      _sender?.send(data, InternetAddress(subnet), discoveryPort);
+    }
+  }
+
+  Future<void> dispose() async {
+    _timer?.cancel();
+    _sender?.close();
+    _receiver?.close();
+    await _controller.close();
+  }
+
+  Future<void> _openSockets() async {
+    _sender ??= await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    _sender?.broadcastEnabled = true;
+
+    if (_receiver != null) return;
+
+    _receiver = await RawDatagramSocket.bind(
+      InternetAddress.anyIPv4,
+      discoveryPort,
+      reuseAddress: true,
+    );
+    _receiver?.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final datagram = _receiver?.receive();
+      if (datagram == null) return;
+      _handleDatagram(datagram);
+    });
+  }
+
+  void _handleDatagram(Datagram datagram) {
+    try {
+      final decoded = jsonDecode(utf8.decode(datagram.data));
+      if (decoded is! Map<String, dynamic>) return;
+      if (decoded['type'] != 'device_announce') return;
+      if (decoded['deviceId'] == _deviceId) return;
+
+      final name = decoded['deviceName']?.toString().trim();
+      final port = decoded['port'];
+      if (name == null || name.isEmpty || port is! int) return;
+
+      _controller.add(
+        DiscoveredDevice(
+          deviceId: decoded['deviceId']?.toString() ?? datagram.address.address,
+          deviceName: name,
+          deviceType: _parseDeviceType(decoded['deviceType']?.toString()),
+          ip: datagram.address.address,
+          port: port,
+          lastSeen: DateTime.now(),
+        ),
+      );
+    } catch (_) {
+      // Ignore malformed packets from other apps on the LAN.
+    }
+  }
+
+  Future<DiscoverySnapshot> _buildSnapshot() async {
+    final ip = await _localIp();
+    final hostname = await _hostName();
+    return DiscoverySnapshot(
+      localDeviceId: _deviceId,
+      localDeviceName: hostname,
+      localDeviceType: _localDeviceType(),
+      localIp: ip,
+      networkLabel: ip == '127.0.0.1' ? '本机预览' : _networkLabel(ip),
+      supported: true,
+    );
+  }
+
+  Future<String> _hostName() async {
+    try {
+      final name = Platform.localHostname.trim();
+      if (name.isNotEmpty) return name;
+    } catch (_) {
+      // Fall through to a platform label.
+    }
+    return switch (Platform.operatingSystem) {
+      'android' => 'Android 设备',
+      'ios' => 'iPhone',
+      'macos' => 'MacBook',
+      'windows' => 'Windows 设备',
+      'linux' => 'Linux 设备',
+      _ => 'AirLink 设备',
+    };
+  }
+
+  Future<String> _localIp() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: false,
+        type: InternetAddressType.IPv4,
+      );
+      final candidates = <_NetworkCandidate>[];
+      for (final networkInterface in interfaces) {
+        for (final address in networkInterface.addresses) {
+          final candidate = _NetworkCandidate(
+            interfaceName: networkInterface.name,
+            address: address.address,
+          );
+          if (_isUsableLanCandidate(candidate)) {
+            candidates.add(candidate);
+          }
+        }
+      }
+
+      if (candidates.isEmpty) return '127.0.0.1';
+      candidates.sort((a, b) => _ipScore(b).compareTo(_ipScore(a)));
+      return candidates.first.address;
+    } catch (_) {
+      return '127.0.0.1';
+    }
+  }
+
+  DiscoveredDeviceType _localDeviceType() {
+    return switch (Platform.operatingSystem) {
+      'android' => DiscoveredDeviceType.android,
+      'ios' => DiscoveredDeviceType.ios,
+      'macos' => DiscoveredDeviceType.macos,
+      'windows' => DiscoveredDeviceType.windows,
+      'linux' => DiscoveredDeviceType.linux,
+      _ => DiscoveredDeviceType.unknown,
+    };
+  }
+
+  bool _isPrivateLanIp(String address) {
+    if (address.startsWith('10.')) return true;
+    if (address.startsWith('192.168.')) return true;
+    final parts = address.split('.');
+    if (parts.length != 4) return false;
+    final second = int.tryParse(parts[1]);
+    return parts.first == '172' &&
+        second != null &&
+        second >= 16 &&
+        second <= 31;
+  }
+
+  bool _isUsableLanCandidate(_NetworkCandidate candidate) {
+    if (!_isPrivateLanIp(candidate.address)) return false;
+    if (candidate.address.startsWith('169.254.')) return false;
+
+    final name = candidate.interfaceName.toLowerCase();
+    final blockedTokens = [
+      'vmware',
+      'virtual',
+      'vethernet',
+      'hyper-v',
+      'docker',
+      'wsl',
+      'loopback',
+      'bluetooth',
+      'vpn',
+      'tun',
+      'tap',
+      'utun',
+      'clash',
+      'tailscale',
+      'zerotier',
+      'meta',
+      'bridge',
+      'npcap',
+    ];
+    return !blockedTokens.any(name.contains);
+  }
+
+  int _ipScore(_NetworkCandidate candidate) {
+    final name = candidate.interfaceName.toLowerCase();
+    var score = 0;
+
+    if (name.contains('wlan') ||
+        name.contains('wi-fi') ||
+        name.contains('wifi') ||
+        name.contains('wireless')) {
+      score += 120;
+    }
+    if (name == 'en0' || name.startsWith('eth') || name.contains('ethernet')) {
+      score += 100;
+    }
+    if (name.startsWith('en')) score += 80;
+
+    if (candidate.address.startsWith('192.168.')) score += 40;
+    if (candidate.address.startsWith('172.')) score += 30;
+    if (candidate.address.startsWith('10.')) score += 20;
+
+    return score;
+  }
+
+  String _networkLabel(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return ip;
+    return '${parts[0]}.${parts[1]}.${parts[2]}.0/24';
+  }
+
+  String? _subnetBroadcast(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    return '${parts[0]}.${parts[1]}.${parts[2]}.255';
+  }
+
+  DiscoveredDeviceType _parseDeviceType(String? value) {
+    return switch (value) {
+      'android' => DiscoveredDeviceType.android,
+      'ios' => DiscoveredDeviceType.ios,
+      'macos' => DiscoveredDeviceType.macos,
+      'windows' => DiscoveredDeviceType.windows,
+      'linux' => DiscoveredDeviceType.linux,
+      'web' => DiscoveredDeviceType.web,
+      _ => DiscoveredDeviceType.unknown,
+    };
+  }
+
+  String _deviceTypeToWire(DiscoveredDeviceType value) {
+    return switch (value) {
+      DiscoveredDeviceType.android => 'android',
+      DiscoveredDeviceType.ios => 'ios',
+      DiscoveredDeviceType.macos => 'macos',
+      DiscoveredDeviceType.windows => 'windows',
+      DiscoveredDeviceType.linux => 'linux',
+      DiscoveredDeviceType.web => 'web',
+      DiscoveredDeviceType.unknown => 'unknown',
+    };
+  }
+}
