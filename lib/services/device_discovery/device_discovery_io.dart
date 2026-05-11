@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import 'discovered_device.dart';
 
 class _NetworkCandidate {
@@ -14,6 +16,7 @@ class _NetworkCandidate {
 class DeviceDiscoveryService {
   static const discoveryPort = 53317;
   static const serverPort = 53318;
+  static const _networkChannel = MethodChannel('airlink/network');
 
   final _controller = StreamController<DiscoveredDevice>.broadcast();
   final _deviceId =
@@ -22,22 +25,32 @@ class DeviceDiscoveryService {
   RawDatagramSocket? _sender;
   RawDatagramSocket? _receiver;
   Timer? _timer;
+  Timer? _scanTimer;
   DiscoverySnapshot? _snapshot;
+  bool _networkDiscoveryLockHeld = false;
 
   Stream<DiscoveredDevice> get devices => _controller.stream;
 
   Future<DiscoverySnapshot> start() async {
     _snapshot = await _buildSnapshot();
+    await _acquireNetworkDiscoveryLock();
     await _openSockets();
     await announceNow();
+    unawaited(_scanSubnet(_snapshot!));
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => announceNow());
+    _scanTimer?.cancel();
+    _scanTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _scanSubnet(_snapshot!),
+    );
     return _snapshot!;
   }
 
   Future<DiscoverySnapshot> refresh() async {
     _snapshot = await _buildSnapshot();
     await announceNow();
+    unawaited(_scanSubnet(_snapshot!));
     return _snapshot!;
   }
 
@@ -65,8 +78,10 @@ class DeviceDiscoveryService {
 
   Future<void> dispose() async {
     _timer?.cancel();
+    _scanTimer?.cancel();
     _sender?.close();
     _receiver?.close();
+    await _releaseNetworkDiscoveryLock();
     await _controller.close();
   }
 
@@ -87,6 +102,29 @@ class DeviceDiscoveryService {
       if (datagram == null) return;
       _handleDatagram(datagram);
     });
+  }
+
+  Future<void> _acquireNetworkDiscoveryLock() async {
+    if (!Platform.isAndroid || _networkDiscoveryLockHeld) return;
+    try {
+      await _networkChannel.invokeMethod<void>('acquireWifiMulticastLock');
+      _networkDiscoveryLockHeld = true;
+    } on MissingPluginException {
+      // Desktop and older mobile builds do not expose this helper.
+    } catch (_) {
+      // UDP discovery can still work on some devices without the lock.
+    }
+  }
+
+  Future<void> _releaseNetworkDiscoveryLock() async {
+    if (!Platform.isAndroid || !_networkDiscoveryLockHeld) return;
+    try {
+      await _networkChannel.invokeMethod<void>('releaseWifiMulticastLock');
+    } catch (_) {
+      // Nothing useful to do during shutdown.
+    } finally {
+      _networkDiscoveryLockHeld = false;
+    }
   }
 
   void _handleDatagram(Datagram datagram) {
@@ -112,6 +150,68 @@ class DeviceDiscoveryService {
       );
     } catch (_) {
       // Ignore malformed packets from other apps on the LAN.
+    }
+  }
+
+  Future<void> _scanSubnet(DiscoverySnapshot snapshot) async {
+    final subnetPrefix = _subnetPrefix(snapshot.localIp);
+    if (subnetPrefix == null) return;
+
+    final localLastOctet = _lastOctet(snapshot.localIp);
+    final addresses = [
+      for (var host = 1; host <= 254; host++)
+        if (host != localLastOctet) '$subnetPrefix.$host',
+    ];
+
+    const batchSize = 32;
+    for (var start = 0; start < addresses.length; start += batchSize) {
+      final end = (start + batchSize).clamp(0, addresses.length);
+      await Future.wait(addresses.sublist(start, end).map(_probeDeviceInfo));
+      if (_controller.isClosed) return;
+    }
+  }
+
+  Future<void> _probeDeviceInfo(String ip) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 350);
+    try {
+      final request = await client
+          .getUrl(Uri.parse('http://$ip:$serverPort/api/device/info'))
+          .timeout(const Duration(milliseconds: 500));
+      final response = await request.close().timeout(
+        const Duration(milliseconds: 700),
+      );
+      if (response.statusCode != HttpStatus.ok) return;
+
+      final body = await response.transform(utf8.decoder).join().timeout(
+        const Duration(milliseconds: 700),
+      );
+      final decoded = jsonDecode(body);
+      if (decoded is! Map<String, dynamic>) return;
+
+      final name = decoded['deviceName']?.toString().trim();
+      if (name == null || name.isEmpty) return;
+
+      _controller.add(
+        DiscoveredDevice(
+          deviceId: decoded['deviceId']?.toString() ?? 'probe-$ip',
+          deviceName: name,
+          deviceType: _parseDeviceType(decoded['deviceType']?.toString()),
+          ip: ip,
+          port: serverPort,
+          lastSeen: DateTime.now(),
+        ),
+      );
+    } on TimeoutException {
+      // Most LAN addresses will not host AirLink; keep probing quiet.
+    } on SocketException {
+      // Device offline or port closed.
+    } on FormatException {
+      // Another service may be running on the same port.
+    } catch (_) {
+      // Discovery must stay best-effort.
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -255,6 +355,18 @@ class DeviceDiscoveryService {
     final parts = ip.split('.');
     if (parts.length != 4) return null;
     return '${parts[0]}.${parts[1]}.${parts[2]}.255';
+  }
+
+  String? _subnetPrefix(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    return '${parts[0]}.${parts[1]}.${parts[2]}';
+  }
+
+  int? _lastOctet(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    return int.tryParse(parts[3]);
   }
 
   DiscoveredDeviceType _parseDeviceType(String? value) {

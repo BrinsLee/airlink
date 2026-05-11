@@ -1,7 +1,9 @@
 package com.airlink.airlink
 
 import android.content.ContentValues
+import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -12,6 +14,8 @@ import java.io.File
 import java.io.FileInputStream
 
 class MainActivity : FlutterActivity() {
+    private var multicastLock: WifiManager.MulticastLock? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(
@@ -39,6 +43,48 @@ class MainActivity : FlutterActivity() {
                 result.error("save_failed", error.message, null)
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "airlink/network"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "acquireWifiMulticastLock" -> {
+                    acquireWifiMulticastLock()
+                    result.success(null)
+                }
+                "releaseWifiMulticastLock" -> {
+                    releaseWifiMulticastLock()
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        releaseWifiMulticastLock()
+        super.onDestroy()
+    }
+
+    private fun acquireWifiMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+
+        val wifiManager =
+            applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        multicastLock = wifiManager?.createMulticastLock("airlink-discovery")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWifiMulticastLock() {
+        multicastLock?.let { lock ->
+            if (lock.isHeld) {
+                lock.release()
+            }
+        }
+        multicastLock = null
     }
 
     private fun saveToDownloads(
