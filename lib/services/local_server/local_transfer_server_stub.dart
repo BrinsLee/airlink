@@ -17,6 +17,7 @@ class IncomingTransferRequest {
     required this.size,
     required this.sourceIp,
     required this.createdAt,
+    required this.encrypted,
   });
 
   final String id;
@@ -24,6 +25,7 @@ class IncomingTransferRequest {
   final int size;
   final String sourceIp;
   final DateTime createdAt;
+  final bool encrypted;
 }
 
 class LocalTransferServer {

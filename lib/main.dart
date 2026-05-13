@@ -194,6 +194,8 @@ class _AirLinkAppState extends State<AirLinkApp> {
                 Text('大小：${formatBytes(request.size)}'),
                 const SizedBox(height: 6),
                 Text('来源：${request.sourceIp}'),
+                const SizedBox(height: 6),
+                Text('传输保护：${request.encrypted ? 'AES-GCM 端到端加密' : '授权令牌'}'),
               ],
             ),
             actions: [
@@ -483,6 +485,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
         file: file,
         targetIp: _selectedDevice.ip,
         targetPort: _selectedDevice.port,
+        encrypted: _encrypt,
         onProgress: (progress) {
           if (!mounted) return;
           setState(() {
@@ -2382,9 +2385,14 @@ class _SettingsPage extends StatelessWidget {
                   _SettingSwitchRow(
                     label: '端到端加密',
                     value: encrypt,
-                    onChanged: null,
+                    onChanged: onEncryptChanged,
                   ),
-                  _SettingTextRow(label: '加密状态', value: '未启用，当前使用授权令牌保护上传'),
+                  _SettingTextRow(
+                    label: '加密状态',
+                    value: encrypt
+                        ? '已启用，文件内容使用 AES-GCM 分块加密'
+                        : '未启用，当前使用授权令牌保护上传',
+                  ),
                 ],
               ),
               const SizedBox(height: 14),

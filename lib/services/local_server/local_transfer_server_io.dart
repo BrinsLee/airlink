@@ -6,6 +6,8 @@ import 'dart:math';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../transfer_encryption.dart';
+
 const _downloadsChannel = MethodChannel('airlink/downloads');
 
 const _transferRequestTimeout = Duration(seconds: 45);
@@ -30,6 +32,7 @@ class IncomingTransferRequest {
     required this.size,
     required this.sourceIp,
     required this.createdAt,
+    required this.encrypted,
   });
 
   final String id;
@@ -37,6 +40,7 @@ class IncomingTransferRequest {
   final int size;
   final String sourceIp;
   final DateTime createdAt;
+  final bool encrypted;
 }
 
 class LocalTransferServer {
@@ -124,6 +128,7 @@ class LocalTransferServer {
     final body = await utf8.decoder.bind(request).join();
     final payload = jsonDecode(body) as Map<String, Object?>;
     final rawName = payload['fileName'] as String?;
+    final encrypted = payload['encrypted'] == true;
     final size = switch (payload['size']) {
       final int value => value,
       final num value => value.toInt(),
@@ -136,6 +141,20 @@ class LocalTransferServer {
       request.response.write('Invalid transfer request');
       await request.response.close();
       return;
+    }
+
+    TransferEncryptionAnswer? encryptionAnswer;
+    if (encrypted) {
+      try {
+        encryptionAnswer = await answerTransferEncryptionOffer(
+          payload['encryption'],
+        );
+      } on FormatException catch (error) {
+        request.response.statusCode = HttpStatus.badRequest;
+        request.response.write(error.message);
+        await request.response.close();
+        return;
+      }
     }
 
     final fileName = _sanitizeFileName(rawName);
@@ -151,6 +170,7 @@ class LocalTransferServer {
         size: size,
         sourceIp: sourceIp,
         createdAt: DateTime.now(),
+        encrypted: encrypted,
       ),
     );
 
@@ -178,8 +198,15 @@ class LocalTransferServer {
       size: size,
       sourceIp: sourceIp,
       expiresAt: DateTime.now().add(_uploadTokenTtl),
+      encryptionSession: encryptionAnswer?.session,
     );
-    request.response.write(jsonEncode({'accepted': true, 'token': token}));
+    request.response.write(
+      jsonEncode({
+        'accepted': true,
+        'token': token,
+        if (encryptionAnswer != null) 'encryption': encryptionAnswer.toJson(),
+      }),
+    );
     await request.response.close();
   }
 
@@ -205,11 +232,33 @@ class LocalTransferServer {
     final sink = workingFile.openWrite();
     var received = 0;
 
-    await for (final chunk in request) {
-      received += chunk.length;
-      sink.add(chunk);
+    try {
+      final encryptionSession = approval.encryptionSession;
+      if (encryptionSession != null) {
+        received = await readEncryptedUpload(
+          source: request,
+          session: encryptionSession,
+          sink: sink,
+        );
+      } else {
+        await for (final chunk in request) {
+          received += chunk.length;
+          sink.add(chunk);
+        }
+      }
+    } catch (_) {
+      await sink.close();
+      await workingFile.delete().catchError((_) => workingFile);
+      rethrow;
     }
     await sink.close();
+
+    if (received != approval.size) {
+      await workingFile.delete().catchError((_) => workingFile);
+      throw HttpException(
+        'Received size mismatch: expected ${approval.size}, got $received',
+      );
+    }
 
     final savedFile = await _publishReceivedFile(
       workingFile: workingFile,
@@ -409,10 +458,12 @@ class _ApprovedUpload {
     required this.size,
     required this.sourceIp,
     required this.expiresAt,
+    this.encryptionSession,
   });
 
   final String fileName;
   final int size;
   final String sourceIp;
   final DateTime expiresAt;
+  final TransferEncryptionSession? encryptionSession;
 }

@@ -36,6 +36,7 @@ dependencies:
   cupertino_icons: ^1.0.8
   file_picker: ^10.3.7
   path_provider: ^2.1.5
+  cryptography: ^2.9.0
 
 dev_dependencies:
   flutter_test:

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 
 import 'selected_transfer_file.dart';
+import '../transfer_encryption.dart';
 
 class FileTransferService {
   Future<SelectedTransferFile?> pickFile() async {
@@ -23,6 +24,7 @@ class FileTransferService {
     required SelectedTransferFile file,
     required String targetIp,
     required int targetPort,
+    required bool encrypted,
     required void Function(TransferProgress progress) onProgress,
   }) async {
     final source = File(file.path);
@@ -31,12 +33,13 @@ class FileTransferService {
     final stopwatch = Stopwatch()..start();
 
     try {
-      final token = await _requestTransferApproval(
+      final approval = await _requestTransferApproval(
         client: client,
         file: file,
         total: total,
         targetIp: targetIp,
         targetPort: targetPort,
+        encrypted: encrypted,
       );
       final request = await client.postUrl(
         Uri.parse('http://$targetIp:$targetPort/api/transfer/upload'),
@@ -45,21 +48,39 @@ class FileTransferService {
         ..contentType = ContentType.binary
         ..set('File-Name', Uri.encodeComponent(file.name))
         ..set('File-Size', total.toString())
-        ..set('Transfer-Token', token);
-      request.contentLength = total;
+        ..set('Transfer-Token', approval.token)
+        ..set(
+          'Transfer-Encrypted',
+          approval.encryptionSession != null ? 'aes-256-gcm' : 'none',
+        );
 
       var sent = 0;
-      await for (final chunk in source.openRead()) {
-        request.add(chunk);
-        sent += chunk.length;
+      void reportProgress(int plainBytesSent) {
+        sent = plainBytesSent;
         final seconds = stopwatch.elapsedMilliseconds / 1000;
         onProgress(
           TransferProgress(
-            sentBytes: sent,
+            sentBytes: plainBytesSent,
             totalBytes: total,
-            speedBytesPerSecond: seconds <= 0 ? 0 : sent / seconds,
+            speedBytesPerSecond: seconds <= 0 ? 0 : plainBytesSent / seconds,
           ),
         );
+      }
+
+      final encryptionSession = approval.encryptionSession;
+      if (encryptionSession != null) {
+        await writeEncryptedFile(
+          source: source,
+          session: encryptionSession,
+          addChunk: request.add,
+          onPlainBytesSent: reportProgress,
+        );
+      } else {
+        request.contentLength = total;
+        await for (final chunk in source.openRead()) {
+          request.add(chunk);
+          reportProgress(sent + chunk.length);
+        }
       }
 
       final response = await request.close();
@@ -75,18 +96,30 @@ class FileTransferService {
     }
   }
 
-  Future<String> _requestTransferApproval({
+  Future<_TransferApproval> _requestTransferApproval({
     required HttpClient client,
     required SelectedTransferFile file,
     required int total,
     required String targetIp,
     required int targetPort,
+    required bool encrypted,
   }) async {
+    final encryptionInitiator = encrypted
+        ? await newTransferEncryptionInitiator()
+        : null;
     final request = await client.postUrl(
       Uri.parse('http://$targetIp:$targetPort/api/transfer/request'),
     );
     request.headers.contentType = ContentType.json;
-    request.write(jsonEncode({'fileName': file.name, 'size': total}));
+    request.write(
+      jsonEncode({
+        'fileName': file.name,
+        'size': total,
+        'encrypted': encrypted,
+        if (encryptionInitiator != null)
+          'encryption': encryptionInitiator.toJson(),
+      }),
+    );
 
     final response = await request.close();
     final body = await response.transform(utf8.decoder).join();
@@ -99,7 +132,17 @@ class FileTransferService {
     if (token == null || token.isEmpty) {
       throw const HttpException('接收方未返回传输授权');
     }
-    return token;
+
+    final encryptionSession = encrypted
+        ? await encryptionInitiator?.complete(payload['encryption'])
+        : null;
+    if (encrypted && encryptionSession == null) {
+      throw const HttpException('接收方未返回加密会话');
+    }
+    return _TransferApproval(
+      token: token,
+      encryptionSession: encryptionSession,
+    );
   }
 
   String _approvalErrorMessage(int statusCode, String body) {
@@ -113,4 +156,14 @@ class FileTransferService {
     if (message.isEmpty) return '接收方确认失败：HTTP $statusCode';
     return '接收方确认失败：HTTP $statusCode $message';
   }
+}
+
+class _TransferApproval {
+  const _TransferApproval({
+    required this.token,
+    required this.encryptionSession,
+  });
+
+  final String token;
+  final TransferEncryptionSession? encryptionSession;
 }
