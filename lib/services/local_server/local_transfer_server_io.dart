@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
 
 import '../device_identity/device_identity.dart';
 import '../file_transfer/resumable_transfer.dart';
+import '../platform_downloads.dart';
+import '../platform_device_name.dart';
 import '../transfer_encryption.dart';
 import '../transfer_integrity.dart';
 
@@ -152,7 +154,7 @@ class LocalTransferServer {
       'appId': 'airlink',
       'service': 'airlink',
       'deviceId': identity.deviceId,
-      'deviceName': _deviceNameOverride ?? Platform.localHostname,
+      'deviceName': _deviceNameOverride ?? await resolvePlatformDeviceName(),
       'deviceType': Platform.operatingSystem,
       'identityPublicKey': identity.publicKeyBase64,
       'identityFingerprint': identity.fingerprint,
@@ -513,12 +515,22 @@ class LocalTransferServer {
     }
 
     if (Platform.isAndroid) {
-      final target = await _fallbackPrivateFile(fileName);
-      await _moveFile(workingFile, target);
-      return _SavedReceivedFile(
-        fileName: target.uri.pathSegments.last,
-        path: target.path,
-      );
+      try {
+        final published = await publishFileToDownloads(
+          source: workingFile,
+          fileName: fileName,
+        );
+        if (published != null) {
+          await workingFile.delete().catchError((_) => workingFile);
+          return _SavedReceivedFile(
+            fileName: published.fileName,
+            path: published.path,
+          );
+        }
+      } catch (_) {
+        // If public Downloads publishing fails, keep the received file in the
+        // private fallback directory rather than losing a completed transfer.
+      }
     }
 
     final directory = await _preferredVisibleDirectory();
@@ -604,11 +616,6 @@ class LocalTransferServer {
     } catch (_) {
       return null;
     }
-  }
-
-  Future<File> _fallbackPrivateFile(String fileName) async {
-    final directory = await _fallbackPrivateDirectory();
-    return _nonConflictingFile(directory, fileName);
   }
 
   Future<Directory> _fallbackPrivateDirectory() async {

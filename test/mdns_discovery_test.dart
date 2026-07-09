@@ -47,4 +47,20 @@ void main() {
 
     expect(devices, isEmpty);
   });
+
+  test('ignores mDNS records without AirLink app marker', () {
+    const snapshot = DiscoverySnapshot(
+      localDeviceId: 'airlink-peer',
+      localDeviceName: '书房 Mac',
+      localDeviceType: DiscoveredDeviceType.macos,
+      localIp: '192.168.1.23',
+      networkLabel: '192.168.1.0/24',
+      supported: true,
+    );
+
+    final packet = buildAirLinkMdnsResponse(snapshot, includeAppMarker: false);
+    final devices = extractAirLinkMdnsDevices(packet, '192.168.1.99');
+
+    expect(devices, isEmpty);
+  });
 }

@@ -43,6 +43,11 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        ndk {
+            // Release 包只面向真实 Android 设备，移除 x86/x86_64 模拟器架构以减小包体积。
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -61,6 +66,14 @@ android {
             if (hasReleaseSigningConfig) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Some dependencies may still ship simulator-only JNI libraries.
+            // Keep the release APK ARM-only so the package does not contain x86/x86_64.
+            excludes += listOf("lib/x86/**", "lib/x86_64/**")
         }
     }
 }

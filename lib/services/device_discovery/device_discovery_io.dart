@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import '../device_identity/device_identity.dart';
+import '../platform_device_name.dart';
 import 'discovered_device.dart';
 import 'mdns_discovery.dart';
 
@@ -299,18 +300,9 @@ class DeviceDiscoveryService {
   }
 
   bool _isAirLinkDeviceInfo(Map<String, dynamic> decoded) {
-    if (decoded['appId'] == _appId || decoded['service'] == _appId) {
-      return true;
-    }
-    if (decoded['type'] == 'device_announce' &&
-        decoded['protocolVersion'] == 1 &&
-        decoded['deviceId']?.toString().startsWith('airlink-') == true) {
-      return true;
-    }
-    return decoded['protocolVersion'] == 1 &&
-        decoded['deviceId']?.toString().startsWith('airlink-') == true &&
-        decoded['identityPublicKey'] != null &&
-        decoded['identityFingerprint'] != null;
+    // Discovery must be strict: only AirLink clients that explicitly publish
+    // our app marker are allowed into the nearby-device list.
+    return decoded['appId'] == _appId || decoded['service'] == _appId;
   }
 
   Future<DiscoverySnapshot> _buildSnapshot() async {
@@ -335,20 +327,7 @@ class DeviceDiscoveryService {
   }
 
   Future<String> _hostName() async {
-    try {
-      final name = Platform.localHostname.trim();
-      if (name.isNotEmpty) return name;
-    } catch (_) {
-      // Fall through to a platform label.
-    }
-    return switch (Platform.operatingSystem) {
-      'android' => 'Android 设备',
-      'ios' => 'iPhone',
-      'macos' => 'MacBook',
-      'windows' => 'Windows 设备',
-      'linux' => 'Linux 设备',
-      _ => 'AirLink 设备',
-    };
+    return resolvePlatformDeviceName();
   }
 
   Future<String> _localIp() async {

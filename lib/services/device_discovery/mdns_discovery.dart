@@ -7,6 +7,7 @@ import 'discovered_device.dart';
 
 const airLinkMdnsServiceName = '_airlink._tcp.local';
 const airLinkMdnsPort = 5353;
+const _airLinkAppId = 'airlink';
 
 final _mdnsAddress = InternetAddress('224.0.0.251');
 
@@ -168,6 +169,8 @@ class MdnsDiscoveryService {
     if (state == null) return;
 
     final txt = state.txt;
+    if (!_isAirLinkTxt(txt)) return;
+
     final deviceId = txt['id'] ?? txt['deviceId'] ?? instance;
     if (deviceId == snapshot?.localDeviceId) return;
 
@@ -206,10 +209,15 @@ Uint8List buildAirLinkMdnsQuery() {
   return builder.toBytes();
 }
 
-Uint8List buildAirLinkMdnsResponse(DiscoverySnapshot snapshot) {
+Uint8List buildAirLinkMdnsResponse(
+  DiscoverySnapshot snapshot, {
+  bool includeAppMarker = true,
+}) {
   final hostName = _hostNameForSnapshot(snapshot);
   final instanceName = _instanceNameForSnapshot(snapshot);
   final txt = {
+    if (includeAppMarker) 'appId': _airLinkAppId,
+    if (includeAppMarker) 'service': _airLinkAppId,
     'id': snapshot.localDeviceId,
     'name': snapshot.localDeviceName,
     'type': _deviceTypeToWire(snapshot.localDeviceType),
@@ -384,6 +392,10 @@ bool _isIpv4(String ip) {
   });
 }
 
+bool _isAirLinkTxt(Map<String, String> txt) {
+  return txt['appId'] == _airLinkAppId || txt['service'] == _airLinkAppId;
+}
+
 String _deviceTypeToWire(DiscoveredDeviceType type) {
   return switch (type) {
     DiscoveredDeviceType.android => 'android',
@@ -544,6 +556,8 @@ class _MdnsDeviceExtractor {
     if (state == null) return null;
 
     final txt = state.txt;
+    if (!_isAirLinkTxt(txt)) return null;
+
     final deviceId = txt['id'] ?? txt['deviceId'] ?? instance;
     if (deviceId == localDeviceId) return null;
 
