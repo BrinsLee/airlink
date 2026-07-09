@@ -2830,11 +2830,13 @@ class _SettingsPage extends StatelessWidget {
         const SizedBox(height: 20),
         Expanded(
           child: ListView(
+            padding: EdgeInsets.only(bottom: isDesktop ? 8 : 24),
             children: [
               _SettingsSection(
-                title: '常规设置',
+                title: '我的设备',
                 children: [
                   _SettingTextRow(
+                    icon: Icons.drive_file_rename_outline_rounded,
                     label: '设备名称',
                     value: localDevice.name,
                     actionLabel: '修改',
@@ -2842,12 +2844,22 @@ class _SettingsPage extends StatelessWidget {
                   ),
                   if (localDevice.identityFingerprint != null)
                     _SettingTextRow(
+                      icon: Icons.fingerprint_rounded,
                       label: '身份指纹',
                       value: localDevice.identityFingerprint!,
                     ),
-                  _SettingTextRow(label: '本机 IP', value: localDevice.ip),
-                  _SettingTextRow(label: '当前网络', value: networkLabel),
                   _SettingTextRow(
+                    icon: Icons.router_outlined,
+                    label: '本机 IP',
+                    value: localDevice.ip,
+                  ),
+                  _SettingTextRow(
+                    icon: Icons.wifi_rounded,
+                    label: '当前网络',
+                    value: networkLabel,
+                  ),
+                  _SettingTextRow(
+                    icon: Icons.folder_outlined,
                     label: '保存路径',
                     value: _savePathLabel(
                       isDesktop: isDesktop,
@@ -2862,24 +2874,30 @@ class _SettingsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
               _SettingsSection(
-                title: '接收设置',
+                title: '接收',
                 children: [
                   _SettingSwitchRow(
+                    icon: Icons.move_to_inbox_rounded,
                     label: '允许接收文件',
                     value: autoReceive,
                     onChanged: onAutoReceiveChanged,
                   ),
                   _SettingSwitchRow(
+                    icon: Icons.rule_folder_outlined,
                     label: '接收文件时询问我',
+                    subtitle: autoReceive ? null : '开启接收后可配置确认方式',
                     value: askBeforeReceive,
                     onChanged: autoReceive ? onAskBeforeReceiveChanged : null,
                   ),
                   _SettingSwitchRow(
+                    icon: Icons.verified_user_outlined,
                     label: '信任设备自动接收',
+                    subtitle: autoReceive ? null : '开启接收后可配置可信设备',
                     value: trustReceive,
                     onChanged: autoReceive ? onTrustReceiveChanged : null,
                   ),
                   _SettingTextRow(
+                    icon: Icons.info_outline_rounded,
                     label: '接收策略',
                     value: _receivePolicyLabel(
                       autoReceive: autoReceive,
@@ -2894,14 +2912,20 @@ class _SettingsPage extends StatelessWidget {
                 title: '可信设备',
                 children: [
                   _SettingTextRow(
+                    icon: Icons.devices_other_rounded,
                     label: '已信任设备',
                     value: '${trustedIdentities.length} 台',
                   ),
                   if (trustedIdentities.isEmpty)
-                    const _SettingTextRow(label: '设备列表', value: '暂无可信设备')
+                    const _SettingTextRow(
+                      icon: Icons.hourglass_empty_rounded,
+                      label: '设备列表',
+                      value: '暂无可信设备',
+                    )
                   else
                     for (final device in trustedIdentities)
                       _SettingTextRow(
+                        icon: Icons.verified_rounded,
                         label: device.deviceName,
                         value: _trustedDeviceMeta(device),
                         actionLabel: '移除',
@@ -2911,19 +2935,25 @@ class _SettingsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
               _SettingsSection(
-                title: '安全设置',
+                title: '安全',
                 children: [
                   _SettingSwitchRow(
+                    icon: Icons.key_rounded,
                     label: '使用授权令牌',
+                    subtitle: '上传前必须完成接收授权',
                     value: true,
                     onChanged: null,
                   ),
                   _SettingSwitchRow(
+                    icon: Icons.lock_outline_rounded,
                     label: '端到端加密',
                     value: encrypt,
                     onChanged: onEncryptChanged,
                   ),
                   _SettingTextRow(
+                    icon: encrypt
+                        ? Icons.shield_rounded
+                        : Icons.shield_outlined,
                     label: '加密状态',
                     value: encrypt
                         ? '已启用，文件内容使用 AES-GCM 分块加密'
@@ -2935,8 +2965,13 @@ class _SettingsPage extends StatelessWidget {
               _SettingsSection(
                 title: '历史记录',
                 children: [
-                  _SettingTextRow(label: '保存历史', value: '已持久保存'),
+                  const _SettingTextRow(
+                    icon: Icons.history_rounded,
+                    label: '保存历史',
+                    value: '已持久保存',
+                  ),
                   _SettingTextRow(
+                    icon: Icons.delete_sweep_outlined,
                     label: '清理历史记录',
                     value: hasHistory ? '可清理' : '暂无记录',
                     actionLabel: '清理',
@@ -2948,8 +2983,13 @@ class _SettingsPage extends StatelessWidget {
               const _SettingsSection(
                 title: '关于',
                 children: [
-                  _SettingTextRow(label: '版本号', value: '1.0.0'),
                   _SettingTextRow(
+                    icon: Icons.info_outline_rounded,
+                    label: '版本号',
+                    value: '1.0.0',
+                  ),
+                  _SettingTextRow(
+                    icon: Icons.settings_ethernet_rounded,
                     label: '协议端口',
                     value: 'UDP 53317 / HTTP 53318',
                   ),
@@ -3476,35 +3516,67 @@ class _SettingsSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _Card(
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          child: Text(
             title,
             style: const TextStyle(
-              color: _blue,
-              fontWeight: FontWeight.w900,
-              fontSize: 13,
+              color: _muted,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
             ),
           ),
-          const SizedBox(height: 8),
-          ...children,
-        ],
+        ),
+        _Card(
+          padding: EdgeInsets.zero,
+          child: Column(
+            children: [
+              for (var index = 0; index < children.length; index++) ...[
+                children[index],
+                if (index != children.length - 1)
+                  const Divider(height: 1, indent: 56, color: _line),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SettingLeadingIcon extends StatelessWidget {
+  const _SettingLeadingIcon(this.icon);
+
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 32,
+      height: 32,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: const Color(0xFFEAF2FF),
+        borderRadius: BorderRadius.circular(8),
       ),
+      child: Icon(icon, color: _blue, size: 18),
     );
   }
 }
 
 class _SettingTextRow extends StatelessWidget {
   const _SettingTextRow({
+    this.icon,
     required this.label,
     required this.value,
     this.actionLabel,
     this.onAction,
   });
 
+  final IconData? icon;
   final String label;
   final String value;
   final String? actionLabel;
@@ -3512,39 +3584,59 @@ class _SettingTextRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 40),
-      child: Row(
-        children: [
-          Text(
-            label,
-            style: const TextStyle(color: _ink, fontWeight: FontWeight.w600),
-          ),
-          const Spacer(),
-          Flexible(
+    final action = actionLabel == null
+        ? null
+        : TextButton(
+            onPressed: onAction,
+            style: TextButton.styleFrom(
+              foregroundColor: onAction == null ? _muted : _blue,
+              minimumSize: const Size(44, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
             child: Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.right,
-              style: const TextStyle(color: _muted, fontSize: 13),
+              actionLabel!,
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+          );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          if (icon != null) ...[
+            _SettingLeadingIcon(icon!),
+            const SizedBox(width: 10),
+          ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ink,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  value,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: _muted, fontSize: 12),
+                ),
+              ],
             ),
           ),
-          if (actionLabel != null) ...[
-            const SizedBox(width: 10),
-            OutlinedButton(
-              onPressed: onAction,
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(54, 30),
-                padding: EdgeInsets.zero,
-                side: const BorderSide(color: _line),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: Text(actionLabel!),
-            ),
-          ],
+          if (action != null) ...[
+            const SizedBox(width: 8),
+            action,
+          ] else
+            const SizedBox(width: 4),
         ],
       ),
     );
@@ -3553,27 +3645,56 @@ class _SettingTextRow extends StatelessWidget {
 
 class _SettingSwitchRow extends StatelessWidget {
   const _SettingSwitchRow({
+    this.icon,
     required this.label,
+    this.subtitle,
     required this.value,
     this.onChanged,
   });
 
+  final IconData? icon;
   final String label;
+  final String? subtitle;
   final bool value;
   final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
-    return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 44),
+    final enabled = onChanged != null;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       child: Row(
         children: [
+          if (icon != null) ...[
+            _SettingLeadingIcon(icon!),
+            const SizedBox(width: 10),
+          ],
           Expanded(
-            child: Text(
-              label,
-              style: const TextStyle(color: _ink, fontWeight: FontWeight.w600),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: enabled ? _ink : _muted,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (subtitle != null) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: _muted, fontSize: 12),
+                  ),
+                ],
+              ],
             ),
           ),
+          const SizedBox(width: 8),
           Switch(
             value: value,
             onChanged: onChanged,

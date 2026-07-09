@@ -144,7 +144,7 @@ void main() {
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.widgetWithText(OutlinedButton, '修改').first);
+    await tester.tap(find.widgetWithText(TextButton, '修改').first);
     await tester.pumpAndSettle();
 
     await tester.enterText(find.byType(TextFormField), '书房 Mac');
