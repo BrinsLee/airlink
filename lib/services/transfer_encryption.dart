@@ -120,6 +120,36 @@ TransferEncryptionSession newTransferEncryptionSession() {
   );
 }
 
+List<int> transferOfferAuthMessage({
+  required String fileName,
+  required int size,
+  required String? sha256Hex,
+  required Object? encryption,
+}) {
+  return utf8.encode(
+    jsonEncode({
+      'role': 'offer',
+      'fileName': fileName,
+      'size': size,
+      'sha256': sha256Hex?.toLowerCase(),
+      'encryption': encryption,
+    }),
+  );
+}
+
+List<int> transferAnswerAuthMessage({
+  required String offerSignature,
+  required Object? encryption,
+}) {
+  return utf8.encode(
+    jsonEncode({
+      'role': 'answer',
+      'offerSignature': offerSignature,
+      'encryption': encryption,
+    }),
+  );
+}
+
 _HandshakePayload _parseHandshakePayload(Object? value) {
   if (value is! Map) {
     throw const FormatException('Missing encryption handshake');
@@ -176,20 +206,22 @@ List<int> _randomBytes(int length) {
 Future<void> writeEncryptedFile({
   required File source,
   required TransferEncryptionSession session,
-  required void Function(List<int> chunk) addChunk,
+  required FutureOr<void> Function(List<int> chunk) addChunk,
   required void Function(int plainBytesSent) onPlainBytesSent,
+  int startOffset = 0,
+  int initialPlainBytesSent = 0,
 }) async {
   final secretKey = SecretKey(session.keyBytes);
-  addChunk(_magic);
+  await addChunk(_magic);
 
-  var sent = 0;
-  await for (final fileChunk in source.openRead()) {
+  var sent = initialPlainBytesSent;
+  await for (final fileChunk in source.openRead(startOffset)) {
     var offset = 0;
     while (offset < fileChunk.length) {
       final end = min(offset + encryptedTransferChunkSize, fileChunk.length);
       final plainChunk = fileChunk.sublist(offset, end);
       final secretBox = await _aesGcm.encrypt(plainChunk, secretKey: secretKey);
-      addChunk(_encodeFrame(secretBox));
+      await addChunk(_encodeFrame(secretBox));
 
       sent += plainChunk.length;
       onPlainBytesSent(sent);
@@ -202,6 +234,7 @@ Future<int> readEncryptedUpload({
   required Stream<List<int>> source,
   required TransferEncryptionSession session,
   required IOSink sink,
+  void Function(List<int> chunk)? onPlainChunk,
 }) async {
   final secretKey = SecretKey(session.keyBytes);
   var buffer = Uint8List(0);
@@ -268,6 +301,7 @@ Future<int> readEncryptedUpload({
         mac: Mac(buffer.sublist(macStart, cipherTextStart)),
       );
       final plainChunk = await _aesGcm.decrypt(secretBox, secretKey: secretKey);
+      onPlainChunk?.call(plainChunk);
       sink.add(plainChunk);
       received += plainChunk.length;
 

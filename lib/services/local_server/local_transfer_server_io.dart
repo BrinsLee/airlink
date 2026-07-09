@@ -3,12 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../device_identity/device_identity.dart';
+import '../file_transfer/resumable_transfer.dart';
 import '../transfer_encryption.dart';
-
-const _downloadsChannel = MethodChannel('airlink/downloads');
+import '../transfer_integrity.dart';
 
 const _transferRequestTimeout = Duration(seconds: 45);
 const _uploadTokenTtl = Duration(minutes: 5);
@@ -18,11 +18,13 @@ class ReceivedFileInfo {
     required this.fileName,
     required this.size,
     required this.path,
+    required this.sourceIp,
   });
 
   final String fileName;
   final int size;
   final String path;
+  final String sourceIp;
 }
 
 class IncomingTransferRequest {
@@ -33,6 +35,11 @@ class IncomingTransferRequest {
     required this.sourceIp,
     required this.createdAt,
     required this.encrypted,
+    this.sourceDeviceId,
+    this.sourceDeviceName,
+    this.sourceIdentityPublicKey,
+    this.sourceIdentityFingerprint,
+    this.identityVerified = false,
   });
 
   final String id;
@@ -41,9 +48,18 @@ class IncomingTransferRequest {
   final String sourceIp;
   final DateTime createdAt;
   final bool encrypted;
+  final String? sourceDeviceId;
+  final String? sourceDeviceName;
+  final String? sourceIdentityPublicKey;
+  final String? sourceIdentityFingerprint;
+  final bool identityVerified;
 }
 
 class LocalTransferServer {
+  LocalTransferServer({String? deviceName, String? saveDirectory})
+    : _deviceNameOverride = _normalizeDeviceName(deviceName),
+      _customSaveDirectory = _normalizePath(saveDirectory);
+
   HttpServer? _server;
   final _receivedController = StreamController<ReceivedFileInfo>.broadcast();
   final _requestController =
@@ -51,10 +67,27 @@ class LocalTransferServer {
   final _pendingRequests = <String, Completer<bool>>{};
   final _approvedUploads = <String, _ApprovedUpload>{};
   final _random = Random.secure();
+  final _identityStore = DeviceIdentityStore();
+  String? _deviceNameOverride;
+  String? _customSaveDirectory;
+  LocalDeviceIdentity? _identity;
 
   Stream<ReceivedFileInfo> get receivedFiles => _receivedController.stream;
   Stream<IncomingTransferRequest> get incomingRequests =>
       _requestController.stream;
+  int? get boundPort => _server?.port;
+
+  void updateDeviceName(String? deviceName) {
+    _deviceNameOverride = _normalizeDeviceName(deviceName);
+  }
+
+  void updateSaveDirectory(String? saveDirectory) {
+    _customSaveDirectory = _normalizePath(saveDirectory);
+  }
+
+  void updateIdentity(LocalDeviceIdentity? identity) {
+    _identity = identity;
+  }
 
   Future<void> start({int port = 53318}) async {
     if (_server != null) return;
@@ -113,9 +146,16 @@ class LocalTransferServer {
   }
 
   Future<void> _handleDeviceInfo(HttpRequest request) async {
+    final identity = _identity ?? await _identityStore.loadOrCreate();
+    _identity = identity;
     final response = {
-      'deviceName': Platform.localHostname,
+      'appId': 'airlink',
+      'service': 'airlink',
+      'deviceId': identity.deviceId,
+      'deviceName': _deviceNameOverride ?? Platform.localHostname,
       'deviceType': Platform.operatingSystem,
+      'identityPublicKey': identity.publicKeyBase64,
+      'identityFingerprint': identity.fingerprint,
       'appVersion': '1.0.0',
       'protocolVersion': 1,
     };
@@ -129,6 +169,10 @@ class LocalTransferServer {
     final payload = jsonDecode(body) as Map<String, Object?>;
     final rawName = payload['fileName'] as String?;
     final encrypted = payload['encrypted'] == true;
+    final rawSha256 = payload['sha256'];
+    final sha256Hex = rawSha256 is String ? rawSha256 : null;
+    final peerIdentity = _parseIdentity(payload['identity']);
+    final offerSignature = _signatureFromAuth(payload['auth']);
     final size = switch (payload['size']) {
       final int value => value,
       final num value => value.toInt(),
@@ -142,10 +186,36 @@ class LocalTransferServer {
       await request.response.close();
       return;
     }
-
+    if (rawSha256 != null && (sha256Hex == null || !isSha256Hex(sha256Hex))) {
+      request.response.statusCode = HttpStatus.badRequest;
+      request.response.write('Invalid transfer checksum');
+      await request.response.close();
+      return;
+    }
     TransferEncryptionAnswer? encryptionAnswer;
+    var identityVerified = false;
     if (encrypted) {
       try {
+        if (peerIdentity == null || offerSignature == null) {
+          throw const FormatException('Missing sender identity signature');
+        }
+        if (fingerprintForPublicKey(peerIdentity.publicKeyBase64) !=
+            peerIdentity.fingerprint) {
+          throw const FormatException('Sender identity fingerprint mismatch');
+        }
+        identityVerified = await _identityStore.verify(
+          message: transferOfferAuthMessage(
+            fileName: rawName,
+            size: size,
+            sha256Hex: sha256Hex,
+            encryption: payload['encryption'],
+          ),
+          signatureBase64: offerSignature,
+          publicKeyBase64: peerIdentity.publicKeyBase64,
+        );
+        if (!identityVerified) {
+          throw const FormatException('Sender identity signature mismatch');
+        }
         encryptionAnswer = await answerTransferEncryptionOffer(
           payload['encryption'],
         );
@@ -158,6 +228,16 @@ class LocalTransferServer {
     }
 
     final fileName = _sanitizeFileName(rawName);
+    final transferId = _transferIdForRequest(
+      payload: payload,
+      fileName: rawName,
+      size: size,
+      sha256Hex: sha256Hex,
+    );
+    final resumeOffset = await _resumeOffsetFor(
+      transferId: transferId,
+      expectedSize: size,
+    );
     final requestId = _newToken('req');
     final sourceIp =
         request.connectionInfo?.remoteAddress.address ?? 'unknown source';
@@ -171,6 +251,11 @@ class LocalTransferServer {
         sourceIp: sourceIp,
         createdAt: DateTime.now(),
         encrypted: encrypted,
+        sourceDeviceId: peerIdentity?.deviceId,
+        sourceDeviceName: peerIdentity?.deviceName,
+        sourceIdentityPublicKey: peerIdentity?.publicKeyBase64,
+        sourceIdentityFingerprint: peerIdentity?.fingerprint,
+        identityVerified: identityVerified,
       ),
     );
 
@@ -193,20 +278,52 @@ class LocalTransferServer {
     }
 
     final token = _newToken('up');
+    final encryptionResponse = encryptionAnswer?.toJson();
+    LocalDeviceIdentity? localIdentity;
+    if (encryptionResponse != null) {
+      localIdentity = _identity ?? await _identityStore.loadOrCreate();
+      _identity = localIdentity;
+    }
+    final answerSignature = encryptionResponse != null && offerSignature != null
+        ? await _identityStore.sign(
+            transferAnswerAuthMessage(
+              offerSignature: offerSignature,
+              encryption: encryptionResponse,
+            ),
+          )
+        : null;
     _approvedUploads[token] = _ApprovedUpload(
       fileName: fileName,
       size: size,
       sourceIp: sourceIp,
       expiresAt: DateTime.now().add(_uploadTokenTtl),
+      sha256Hex: sha256Hex?.toLowerCase(),
+      transferId: transferId,
+      resumeOffset: resumeOffset,
       encryptionSession: encryptionAnswer?.session,
     );
-    request.response.write(
-      jsonEncode({
-        'accepted': true,
-        'token': token,
-        if (encryptionAnswer != null) 'encryption': encryptionAnswer.toJson(),
-      }),
-    );
+    final responsePayload = <String, Object?>{
+      'accepted': true,
+      'token': token,
+      'transferId': transferId,
+      'resumeOffset': resumeOffset,
+      'resumable': true,
+    };
+    if (encryptionResponse != null) {
+      responsePayload['encryption'] = encryptionResponse;
+      responsePayload['identity'] = {
+        'deviceId': localIdentity!.deviceId,
+        'publicKey': localIdentity.publicKeyBase64,
+        'fingerprint': localIdentity.fingerprint,
+      };
+    }
+    if (answerSignature != null) {
+      responsePayload['auth'] = {
+        'algorithm': 'ed25519',
+        'signature': answerSignature,
+      };
+    }
+    request.response.write(jsonEncode(responsePayload));
     await request.response.close();
   }
 
@@ -228,8 +345,38 @@ class LocalTransferServer {
     }
 
     final fileName = _sanitizeFileName(Uri.decodeComponent(encodedName));
-    final workingFile = await _createWorkingFile(fileName);
-    final sink = workingFile.openWrite();
+    final workingFile = await _partialFileFor(approval.transferId);
+    final currentOffset = await workingFile.exists()
+        ? await workingFile.length()
+        : 0;
+    if (currentOffset != approval.resumeOffset) {
+      request.response.statusCode = HttpStatus.conflict;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode({
+          'success': false,
+          'message': 'Resume offset changed',
+          'resumeOffset': currentOffset,
+        }),
+      );
+      await request.response.close();
+      return;
+    }
+
+    final expectedSha256 = approval.sha256Hex;
+    final uploadDigest = expectedSha256 == null ? null : Sha256StreamDigest();
+    if (uploadDigest != null && approval.resumeOffset > 0) {
+      await for (final chunk in workingFile.openRead(
+        0,
+        approval.resumeOffset,
+      )) {
+        uploadDigest.add(chunk);
+      }
+    }
+
+    final sink = workingFile.openWrite(
+      mode: approval.resumeOffset == 0 ? FileMode.write : FileMode.append,
+    );
     var received = 0;
 
     try {
@@ -239,38 +386,58 @@ class LocalTransferServer {
           source: request,
           session: encryptionSession,
           sink: sink,
+          onPlainChunk: uploadDigest?.add,
         );
       } else {
         await for (final chunk in request) {
           received += chunk.length;
+          uploadDigest?.add(chunk);
           sink.add(chunk);
         }
       }
     } catch (_) {
       await sink.close();
-      await workingFile.delete().catchError((_) => workingFile);
       rethrow;
     }
     await sink.close();
 
-    if (received != approval.size) {
-      await workingFile.delete().catchError((_) => workingFile);
-      throw HttpException(
-        'Received size mismatch: expected ${approval.size}, got $received',
+    final totalReceived = approval.resumeOffset + received;
+    if (totalReceived != approval.size) {
+      request.response.statusCode = HttpStatus.conflict;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode({
+          'success': false,
+          'message': 'Upload incomplete',
+          'resumeOffset': totalReceived,
+        }),
       );
+      await request.response.close();
+      return;
+    }
+
+    if (expectedSha256 != null && uploadDigest != null) {
+      final actualSha256 = uploadDigest.close();
+      if (actualSha256.toLowerCase() != expectedSha256) {
+        await workingFile.delete().catchError((_) => workingFile);
+        throw HttpException(
+          'Received checksum mismatch: expected $expectedSha256, got $actualSha256',
+        );
+      }
     }
 
     final savedFile = await _publishReceivedFile(
       workingFile: workingFile,
       fileName: fileName,
-      size: received,
+      size: totalReceived,
     );
 
     _receivedController.add(
       ReceivedFileInfo(
         fileName: savedFile.fileName,
-        size: received,
+        size: totalReceived,
         path: savedFile.path,
+        sourceIp: approval.sourceIp,
       ),
     );
 
@@ -279,7 +446,7 @@ class LocalTransferServer {
       jsonEncode({
         'success': true,
         'fileName': savedFile.fileName,
-        'size': received,
+        'size': totalReceived,
         'path': savedFile.path,
       }),
     );
@@ -303,22 +470,31 @@ class LocalTransferServer {
     final fileName = _sanitizeFileName(Uri.decodeComponent(encodedName));
     if (approval.fileName != fileName) return null;
 
+    final transferId = request.headers.value('Transfer-Id');
+    if (transferId == null ||
+        sanitizeTransferId(transferId) != approval.transferId) {
+      return null;
+    }
+
+    final uploadOffset = int.tryParse(
+      request.headers.value('Transfer-Offset') ?? '',
+    );
+    if (uploadOffset != approval.resumeOffset) {
+      return null;
+    }
+
     final expectedSize = request.headers.value('File-Size');
     if (expectedSize != null && int.tryParse(expectedSize) != approval.size) {
       return null;
     }
 
-    return approval;
-  }
-
-  Future<File> _createWorkingFile(String fileName) async {
-    if (Platform.isAndroid) {
-      final directory = await _temporaryReceiveDirectory();
-      return _nonConflictingFile(directory, fileName);
+    final expectedSha256 = approval.sha256Hex;
+    final uploadSha256 = request.headers.value('File-Sha256')?.toLowerCase();
+    if (expectedSha256 != null && uploadSha256 != expectedSha256) {
+      return null;
     }
 
-    final directory = await _preferredVisibleDirectory();
-    return _nonConflictingFile(directory, fileName);
+    return approval;
   }
 
   Future<_SavedReceivedFile> _publishReceivedFile({
@@ -326,35 +502,69 @@ class LocalTransferServer {
     required String fileName,
     required int size,
   }) async {
-    if (Platform.isAndroid) {
-      try {
-        final result = await _downloadsChannel
-            .invokeMapMethod<String, Object?>('saveToDownloads', {
-              'sourcePath': workingFile.path,
-              'fileName': fileName,
-              'mimeType': _guessMimeType(fileName),
-            });
-        if (result != null) {
-          await workingFile.delete().catchError((_) => workingFile);
-          return _SavedReceivedFile(
-            fileName: result['fileName'] as String? ?? fileName,
-            path: result['path'] as String? ?? 'Download/AirLink/$fileName',
-          );
-        }
-      } catch (_) {
-        final fallback = await _fallbackPrivateFile(fileName);
-        await workingFile.copy(fallback.path);
-        await workingFile.delete().catchError((_) => workingFile);
-        return _SavedReceivedFile(
-          fileName: fallback.uri.pathSegments.last,
-          path: fallback.path,
-        );
-      }
+    final customDirectory = await _customReceiveDirectory();
+    if (customDirectory != null) {
+      final target = await _nonConflictingFile(customDirectory, fileName);
+      await _moveFile(workingFile, target);
+      return _SavedReceivedFile(
+        fileName: target.uri.pathSegments.last,
+        path: target.path,
+      );
     }
 
+    if (Platform.isAndroid) {
+      final target = await _fallbackPrivateFile(fileName);
+      await _moveFile(workingFile, target);
+      return _SavedReceivedFile(
+        fileName: target.uri.pathSegments.last,
+        path: target.path,
+      );
+    }
+
+    final directory = await _preferredVisibleDirectory();
+    final target = await _nonConflictingFile(directory, fileName);
+    await _moveFile(workingFile, target);
     return _SavedReceivedFile(
-      fileName: workingFile.uri.pathSegments.last,
-      path: workingFile.path,
+      fileName: target.uri.pathSegments.last,
+      path: target.path,
+    );
+  }
+
+  Future<File> _partialFileFor(String transferId) async {
+    final directory = await _partialReceiveDirectory();
+    return File(
+      '${directory.path}${Platform.pathSeparator}${sanitizeTransferId(transferId)}.part',
+    );
+  }
+
+  Future<int> _resumeOffsetFor({
+    required String transferId,
+    required int expectedSize,
+  }) async {
+    final partial = await _partialFileFor(transferId);
+    if (!await partial.exists()) return 0;
+    final length = await partial.length();
+    if (length <= 0 || length >= expectedSize) {
+      await partial.delete().catchError((_) => partial);
+      return 0;
+    }
+    return length;
+  }
+
+  Future<Directory> _partialReceiveDirectory() async {
+    final customDirectory = await _customReceiveDirectory();
+    if (customDirectory != null) {
+      return _childDirectory(customDirectory, '.airlink-partials');
+    }
+    if (Platform.isAndroid) {
+      return _childDirectory(
+        await _fallbackPrivateDirectory(),
+        '.airlink-partials',
+      );
+    }
+    return _childDirectory(
+      await _preferredVisibleDirectory(),
+      '.airlink-partials',
     );
   }
 
@@ -382,24 +592,40 @@ class LocalTransferServer {
     return directory;
   }
 
-  Future<Directory> _temporaryReceiveDirectory() async {
-    final base = await getTemporaryDirectory();
-    final directory = Directory(
-      '${base.path}${Platform.pathSeparator}AirLinkReceiving',
-    );
+  Future<Directory?> _customReceiveDirectory() async {
+    final path = _customSaveDirectory;
+    if (path == null || path.isEmpty) return null;
+    try {
+      final directory = Directory(path);
+      if (!await directory.exists()) {
+        await directory.create(recursive: true);
+      }
+      return directory;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<File> _fallbackPrivateFile(String fileName) async {
+    final directory = await _fallbackPrivateDirectory();
+    return _nonConflictingFile(directory, fileName);
+  }
+
+  Future<Directory> _fallbackPrivateDirectory() async {
+    final base = await getApplicationDocumentsDirectory();
+    final directory = Directory('${base.path}${Platform.pathSeparator}AirLink');
     if (!await directory.exists()) {
       await directory.create(recursive: true);
     }
     return directory;
   }
 
-  Future<File> _fallbackPrivateFile(String fileName) async {
-    final base = await getApplicationDocumentsDirectory();
-    final directory = Directory('${base.path}${Platform.pathSeparator}AirLink');
+  Future<Directory> _childDirectory(Directory parent, String name) async {
+    final directory = Directory('${parent.path}${Platform.pathSeparator}$name');
     if (!await directory.exists()) {
       await directory.create(recursive: true);
     }
-    return _nonConflictingFile(directory, fileName);
+    return directory;
   }
 
   Future<File> _nonConflictingFile(Directory directory, String fileName) async {
@@ -419,23 +645,38 @@ class LocalTransferServer {
     return candidate;
   }
 
+  Future<void> _moveFile(File source, File target) async {
+    try {
+      await source.rename(target.path);
+    } on FileSystemException {
+      await source.copy(target.path);
+      await source.delete().catchError((_) => source);
+    }
+  }
+
   String _sanitizeFileName(String value) {
     final sanitized = value.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
     return sanitized.isEmpty ? 'airlink-file' : sanitized;
   }
 
-  String _guessMimeType(String fileName) {
-    final lower = fileName.toLowerCase();
-    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-    if (lower.endsWith('.png')) return 'image/png';
-    if (lower.endsWith('.gif')) return 'image/gif';
-    if (lower.endsWith('.webp')) return 'image/webp';
-    if (lower.endsWith('.pdf')) return 'application/pdf';
-    if (lower.endsWith('.zip')) return 'application/zip';
-    if (lower.endsWith('.mp4')) return 'video/mp4';
-    if (lower.endsWith('.mp3')) return 'audio/mpeg';
-    if (lower.endsWith('.txt')) return 'text/plain';
-    return 'application/octet-stream';
+  String _transferIdForRequest({
+    required Map<String, Object?> payload,
+    required String fileName,
+    required int size,
+    required String? sha256Hex,
+  }) {
+    final requestedId = payload['transferId']?.toString().trim();
+    if (requestedId != null && requestedId.isNotEmpty) {
+      return sanitizeTransferId(requestedId);
+    }
+    if (sha256Hex != null) {
+      return buildResumableTransferId(
+        fileName: fileName,
+        size: size,
+        sha256Hex: sha256Hex,
+      );
+    }
+    return sanitizeTransferId('tr-$fileName-$size');
   }
 
   String _newToken(String prefix) {
@@ -443,6 +684,56 @@ class LocalTransferServer {
     final encoded = base64UrlEncode(bytes).replaceAll('=', '');
     return '$prefix-${DateTime.now().microsecondsSinceEpoch}-$encoded';
   }
+
+  static String? _normalizeDeviceName(String? value) {
+    final name = value?.trim();
+    if (name == null || name.isEmpty) return null;
+    return name;
+  }
+
+  static String? _normalizePath(String? value) {
+    final path = value?.trim();
+    if (path == null || path.isEmpty) return null;
+    return path;
+  }
+}
+
+class _PeerIdentity {
+  const _PeerIdentity({
+    required this.deviceId,
+    required this.deviceName,
+    required this.publicKeyBase64,
+    required this.fingerprint,
+  });
+
+  final String deviceId;
+  final String? deviceName;
+  final String publicKeyBase64;
+  final String fingerprint;
+}
+
+_PeerIdentity? _parseIdentity(Object? value) {
+  if (value is! Map) return null;
+  final publicKey = value['publicKey']?.toString().trim();
+  final fingerprint = normalizeFingerprint(
+    value['fingerprint']?.toString() ?? '',
+  );
+  if (publicKey == null || publicKey.isEmpty || fingerprint.isEmpty) {
+    return null;
+  }
+  return _PeerIdentity(
+    deviceId: value['deviceId']?.toString() ?? '',
+    deviceName: value['deviceName']?.toString(),
+    publicKeyBase64: publicKey,
+    fingerprint: fingerprint,
+  );
+}
+
+String? _signatureFromAuth(Object? auth) {
+  if (auth is! Map) return null;
+  if (auth['algorithm'] != 'ed25519') return null;
+  final signature = auth['signature']?.toString().trim();
+  return signature == null || signature.isEmpty ? null : signature;
 }
 
 class _SavedReceivedFile {
@@ -458,6 +749,9 @@ class _ApprovedUpload {
     required this.size,
     required this.sourceIp,
     required this.expiresAt,
+    required this.sha256Hex,
+    required this.transferId,
+    required this.resumeOffset,
     this.encryptionSession,
   });
 
@@ -465,5 +759,8 @@ class _ApprovedUpload {
   final int size;
   final String sourceIp;
   final DateTime expiresAt;
+  final String? sha256Hex;
+  final String transferId;
+  final int resumeOffset;
   final TransferEncryptionSession? encryptionSession;
 }

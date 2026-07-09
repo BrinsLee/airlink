@@ -4,7 +4,9 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import '../device_identity/device_identity.dart';
 import 'discovered_device.dart';
+import 'mdns_discovery.dart';
 
 class _NetworkCandidate {
   const _NetworkCandidate({required this.interfaceName, required this.address});
@@ -16,25 +18,72 @@ class _NetworkCandidate {
 class DeviceDiscoveryService {
   static const discoveryPort = 53317;
   static const serverPort = 53318;
+  static const _appId = 'airlink';
   static const _networkChannel = MethodChannel('airlink/network');
+
+  DeviceDiscoveryService({String? deviceName}) {
+    _deviceNameOverride = _normalizeDeviceName(deviceName);
+  }
 
   final _controller = StreamController<DiscoveredDevice>.broadcast();
   final _deviceId =
       'airlink-${DateTime.now().microsecondsSinceEpoch.toRadixString(16)}';
+  String? _deviceNameOverride;
+  LocalDeviceIdentity? _identity;
 
   RawDatagramSocket? _sender;
   RawDatagramSocket? _receiver;
   Timer? _timer;
   Timer? _scanTimer;
+  final _mdns = MdnsDiscoveryService();
+  StreamSubscription<DiscoveredDevice>? _mdnsSubscription;
   DiscoverySnapshot? _snapshot;
   bool _networkDiscoveryLockHeld = false;
 
   Stream<DiscoveredDevice> get devices => _controller.stream;
 
+  void updateDeviceName(String? deviceName) {
+    final normalized = _normalizeDeviceName(deviceName);
+    _deviceNameOverride = normalized;
+    final snapshot = _snapshot;
+    if (snapshot != null) {
+      _snapshot = DiscoverySnapshot(
+        localDeviceId: snapshot.localDeviceId,
+        localDeviceName: normalized ?? snapshot.localDeviceName,
+        localDeviceType: snapshot.localDeviceType,
+        localIp: snapshot.localIp,
+        networkLabel: snapshot.networkLabel,
+        supported: snapshot.supported,
+        identityPublicKey: snapshot.identityPublicKey,
+        identityFingerprint: snapshot.identityFingerprint,
+      );
+      _mdns.updateSnapshot(_snapshot!);
+    }
+  }
+
+  void updateIdentity(LocalDeviceIdentity? identity) {
+    _identity = identity;
+    final snapshot = _snapshot;
+    if (snapshot != null) {
+      _snapshot = DiscoverySnapshot(
+        localDeviceId: identity?.deviceId ?? snapshot.localDeviceId,
+        localDeviceName: snapshot.localDeviceName,
+        localDeviceType: snapshot.localDeviceType,
+        localIp: snapshot.localIp,
+        networkLabel: snapshot.networkLabel,
+        supported: snapshot.supported,
+        identityPublicKey: identity?.publicKeyBase64,
+        identityFingerprint: identity?.fingerprint,
+      );
+      _mdns.updateSnapshot(_snapshot!);
+    }
+  }
+
   Future<DiscoverySnapshot> start() async {
     _snapshot = await _buildSnapshot();
     await _acquireNetworkDiscoveryLock();
     await _openSockets();
+    unawaited(_startMdns(_snapshot!));
     await announceNow();
     unawaited(_scanSubnet(_snapshot!));
     _timer?.cancel();
@@ -49,6 +98,9 @@ class DeviceDiscoveryService {
 
   Future<DiscoverySnapshot> refresh() async {
     _snapshot = await _buildSnapshot();
+    _mdns.updateSnapshot(_snapshot!);
+    unawaited(_mdns.queryNow());
+    unawaited(_mdns.announceNow());
     await announceNow();
     unawaited(_scanSubnet(_snapshot!));
     return _snapshot!;
@@ -60,10 +112,15 @@ class DeviceDiscoveryService {
 
     final payload = jsonEncode({
       'type': 'device_announce',
+      'appId': _appId,
       'protocolVersion': 1,
       'deviceId': snapshot.localDeviceId,
       'deviceName': snapshot.localDeviceName,
       'deviceType': _deviceTypeToWire(snapshot.localDeviceType),
+      if (snapshot.identityPublicKey != null)
+        'identityPublicKey': snapshot.identityPublicKey,
+      if (snapshot.identityFingerprint != null)
+        'identityFingerprint': snapshot.identityFingerprint,
       'port': serverPort,
       'timestamp': DateTime.now().millisecondsSinceEpoch,
     });
@@ -79,6 +136,8 @@ class DeviceDiscoveryService {
   Future<void> dispose() async {
     _timer?.cancel();
     _scanTimer?.cancel();
+    await _mdnsSubscription?.cancel();
+    await _mdns.dispose();
     _sender?.close();
     _receiver?.close();
     await _releaseNetworkDiscoveryLock();
@@ -102,6 +161,19 @@ class DeviceDiscoveryService {
       if (datagram == null) return;
       _handleDatagram(datagram);
     });
+  }
+
+  Future<void> _startMdns(DiscoverySnapshot snapshot) async {
+    _mdnsSubscription ??= _mdns.devices.listen((device) {
+      if (!_controller.isClosed) {
+        _controller.add(device);
+      }
+    });
+    try {
+      await _mdns.start(snapshot);
+    } catch (_) {
+      // Bonjour/mDNS can be unavailable on restricted networks; UDP remains.
+    }
   }
 
   Future<void> _acquireNetworkDiscoveryLock() async {
@@ -132,7 +204,12 @@ class DeviceDiscoveryService {
       final decoded = jsonDecode(utf8.decode(datagram.data));
       if (decoded is! Map<String, dynamic>) return;
       if (decoded['type'] != 'device_announce') return;
-      if (decoded['deviceId'] == _deviceId) return;
+      if (!_isAirLinkDeviceInfo(decoded)) return;
+      final announcedDeviceId = decoded['deviceId']?.toString();
+      if (announcedDeviceId == _deviceId ||
+          announcedDeviceId == _identity?.deviceId) {
+        return;
+      }
 
       final name = decoded['deviceName']?.toString().trim();
       final port = decoded['port'];
@@ -140,12 +217,14 @@ class DeviceDiscoveryService {
 
       _controller.add(
         DiscoveredDevice(
-          deviceId: decoded['deviceId']?.toString() ?? datagram.address.address,
+          deviceId: announcedDeviceId ?? datagram.address.address,
           deviceName: name,
           deviceType: _parseDeviceType(decoded['deviceType']?.toString()),
           ip: datagram.address.address,
           port: port,
           lastSeen: DateTime.now(),
+          identityPublicKey: decoded['identityPublicKey']?.toString(),
+          identityFingerprint: decoded['identityFingerprint']?.toString(),
         ),
       );
     } catch (_) {
@@ -183,11 +262,13 @@ class DeviceDiscoveryService {
       );
       if (response.statusCode != HttpStatus.ok) return;
 
-      final body = await response.transform(utf8.decoder).join().timeout(
-        const Duration(milliseconds: 700),
-      );
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(milliseconds: 700));
       final decoded = jsonDecode(body);
       if (decoded is! Map<String, dynamic>) return;
+      if (!_isAirLinkDeviceInfo(decoded)) return;
 
       final name = decoded['deviceName']?.toString().trim();
       if (name == null || name.isEmpty) return;
@@ -200,6 +281,8 @@ class DeviceDiscoveryService {
           ip: ip,
           port: serverPort,
           lastSeen: DateTime.now(),
+          identityPublicKey: decoded['identityPublicKey']?.toString(),
+          identityFingerprint: decoded['identityFingerprint']?.toString(),
         ),
       );
     } on TimeoutException {
@@ -215,17 +298,40 @@ class DeviceDiscoveryService {
     }
   }
 
+  bool _isAirLinkDeviceInfo(Map<String, dynamic> decoded) {
+    if (decoded['appId'] == _appId || decoded['service'] == _appId) {
+      return true;
+    }
+    if (decoded['type'] == 'device_announce' &&
+        decoded['protocolVersion'] == 1 &&
+        decoded['deviceId']?.toString().startsWith('airlink-') == true) {
+      return true;
+    }
+    return decoded['protocolVersion'] == 1 &&
+        decoded['deviceId']?.toString().startsWith('airlink-') == true &&
+        decoded['identityPublicKey'] != null &&
+        decoded['identityFingerprint'] != null;
+  }
+
   Future<DiscoverySnapshot> _buildSnapshot() async {
     final ip = await _localIp();
-    final hostname = await _hostName();
+    final hostname = _deviceNameOverride ?? await _hostName();
     return DiscoverySnapshot(
-      localDeviceId: _deviceId,
+      localDeviceId: _identity?.deviceId ?? _deviceId,
       localDeviceName: hostname,
       localDeviceType: _localDeviceType(),
       localIp: ip,
       networkLabel: ip == '127.0.0.1' ? '本机预览' : _networkLabel(ip),
       supported: true,
+      identityPublicKey: _identity?.publicKeyBase64,
+      identityFingerprint: _identity?.fingerprint,
     );
+  }
+
+  String? _normalizeDeviceName(String? value) {
+    final name = value?.trim();
+    if (name == null || name.isEmpty) return null;
+    return name;
   }
 
   Future<String> _hostName() async {

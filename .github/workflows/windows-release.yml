@@ -1,0 +1,57 @@
+name: Windows Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    name: Build Windows release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test
+
+      - name: Build Windows
+        run: flutter build windows --release
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionLine = Select-String -Path pubspec.yaml -Pattern '^version:\s*(.+)$' | Select-Object -First 1
+          $version = if ($versionLine) { $versionLine.Matches[0].Groups[1].Value.Trim() } else { "release" }
+          $safeVersion = $version -replace '\+', '-'
+          $packageDir = "dist\AirLink-windows-$safeVersion"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item -Path "build\windows\x64\runner\Release" -Destination $packageDir -Recurse
+          Compress-Archive -Path "$packageDir\*" -DestinationPath "$packageDir.zip" -Force
+          "PACKAGE_ZIP=$packageDir.zip" >> $env:GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLink-windows-release
+          path: ${{ env.PACKAGE_ZIP }}
+          if-no-files-found: error

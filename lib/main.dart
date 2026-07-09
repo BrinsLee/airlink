@@ -1,11 +1,17 @@
 import 'dart:async';
 
+import 'package:airlink/services/app_settings/app_settings.dart';
 import 'package:airlink/services/device_discovery/device_discovery.dart';
 import 'package:airlink/services/device_discovery/discovered_device.dart';
+import 'package:airlink/services/device_identity/device_identity.dart';
 import 'package:airlink/services/file_transfer/file_transfer.dart';
 import 'package:airlink/services/file_transfer/selected_transfer_file.dart';
 import 'package:airlink/services/local_server/local_transfer_server.dart';
+import 'package:airlink/services/transfer_history/transfer_history.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 void main() {
   runApp(const AirLinkApp());
@@ -19,13 +25,56 @@ const _blue = Color(0xFF1F73F1);
 const _green = Color(0xFF23C16B);
 const _red = Color(0xFFFF4D5D);
 
+// 主导航的四个一级页面。桌面端用侧边栏展示，移动端用底部导航展示。
 enum AirTab { devices, transfers, history, settings }
 
+// 一级页面内的二级流程页，例如从设备列表进入发送页、从传输列表进入详情页。
 enum FlowPage { main, send, activeTransfer, receive }
 
+// UI 层只关心这三种传输状态，底层的网络错误会被归并到 failed。
 enum TransferItemStatus { running, completed, failed }
 
 enum TransferItemDirection { send, receive }
+
+// 当前项目暂时没有接入 arb 文件，这里先用一个轻量级本地化对象集中管理文案。
+class AirLinkLocalizations {
+  const AirLinkLocalizations(this.locale);
+
+  final Locale locale;
+
+  static const delegate = _AirLinkLocalizationsDelegate();
+
+  static AirLinkLocalizations of(BuildContext context) {
+    return Localizations.of<AirLinkLocalizations>(
+      context,
+      AirLinkLocalizations,
+    )!;
+  }
+
+  bool get _isChinese => locale.languageCode == 'zh';
+
+  String get devicesTab => _isChinese ? '设备' : 'Devices';
+  String get transfersTab => _isChinese ? '传输' : 'Transfers';
+  String get historyTab => _isChinese ? '历史' : 'History';
+  String get settingsTab => _isChinese ? '设置' : 'Settings';
+}
+
+class _AirLinkLocalizationsDelegate
+    extends LocalizationsDelegate<AirLinkLocalizations> {
+  const _AirLinkLocalizationsDelegate();
+
+  @override
+  bool isSupported(Locale locale) =>
+      const ['zh', 'en'].contains(locale.languageCode);
+
+  @override
+  Future<AirLinkLocalizations> load(Locale locale) {
+    return SynchronousFuture(AirLinkLocalizations(locale));
+  }
+
+  @override
+  bool shouldReload(_AirLinkLocalizationsDelegate old) => false;
+}
 
 class AirLinkApp extends StatefulWidget {
   const AirLinkApp({super.key});
@@ -35,41 +84,65 @@ class AirLinkApp extends StatefulWidget {
 }
 
 class _AirLinkAppState extends State<AirLinkApp> {
+  // Service 层对象负责和平台、网络、文件系统打交道；State 只做流程编排和 UI 状态同步。
   final _discovery = DeviceDiscoveryService();
   final _fileTransfer = FileTransferService();
   final _localServer = LocalTransferServer();
+  final _settingsStore = AppSettingsStore();
+  final _historyStore = TransferHistoryStore();
+  final _identityStore = DeviceIdentityStore();
+
+  // 这些 key 让非 Widget 回调也能弹出确认框和 SnackBar，例如收到远端传输请求时。
   final _navigatorKey = GlobalKey<NavigatorState>();
   final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
+
+  // 长生命周期的 stream 订阅必须在 dispose 里释放，否则热重载或页面销毁后仍会回调 setState。
   StreamSubscription<DiscoveredDevice>? _deviceSubscription;
   StreamSubscription<ReceivedFileInfo>? _receivedFileSubscription;
   StreamSubscription<IncomingTransferRequest>? _transferRequestSubscription;
 
+  // 页面路由状态：tab 控制一级导航，flow 控制当前 tab 内部展示哪个流程页。
   AirTab _tab = AirTab.devices;
   FlowPage _flow = FlowPage.main;
+
+  // 发送流程状态：选择的目标设备、文件队列、进度和错误信息都在这里集中维护。
   DeviceItem _selectedDevice = _defaultLocalDevice;
   SelectedTransferFile? _selectedFile;
+  List<SelectedTransferFile> _selectedFiles = const [];
   TransferProgress? _transferProgress;
   String _transferStatus = 'idle';
   String? _transferError;
+
+  // 当前会话中的传输列表。完成/失败后会异步写入 TransferHistoryStore。
   List<TransferItem> _transfers = const [];
   int _transferFilterIndex = 0;
   String? _activeTransferId;
+
+  // 设备发现状态：包含本机、附近设备、搜索词和网络探测状态。
   DeviceItem _localDevice = _defaultLocalDevice;
   List<DeviceItem> _devices = const [_defaultLocalDevice];
   String _networkLabel = '正在检测网络';
   String _searchQuery = '';
   bool _discovering = true;
   bool _discoverySupported = true;
+
+  // 接收与安全设置。启动时从 AppSettingsStore 读取，变更后立即落盘。
   bool _autoReceive = true;
   bool _askBeforeReceive = true;
   bool _trustReceive = false;
   bool _encrypt = false;
+  String? _saveDirectory;
+  AppSettings _settings = const AppSettings();
+
+  // 已信任的设备身份，用于“信任设备自动接收”和端到端加密身份展示。
+  List<TrustedDeviceIdentity> _trustedIdentities = const [];
 
   @override
   void initState() {
     super.initState();
-    _startDiscovery();
-    _startLocalServer();
+    // 历史记录不影响启动主流程，所以单独加载；发现服务和接收服务随后串行启动。
+    _loadTransferHistory();
+    unawaited(_loadSettingsAndStartServices());
   }
 
   @override
@@ -94,6 +167,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
     setState(() {
       _selectedDevice = device;
       _selectedFile = null;
+      _selectedFiles = const [];
       _transferProgress = null;
       _transferStatus = 'idle';
       _transferError = null;
@@ -106,27 +180,27 @@ class _AirLinkAppState extends State<AirLinkApp> {
   Future<void> _startLocalServer() async {
     try {
       await _localServer.start(port: 53318);
+      // 本地服务会同时暴露接收请求流和文件完成流：请求流负责授权，完成流负责更新 UI。
       _transferRequestSubscription = _localServer.incomingRequests.listen(
         _handleIncomingTransferRequest,
       );
       _receivedFileSubscription = _localServer.receivedFiles.listen((file) {
         if (!mounted) return;
+        final item = TransferItem(
+          id: 'receive-${DateTime.now().microsecondsSinceEpoch}',
+          file: file.fileName,
+          peer: file.sourceIp,
+          direction: TransferItemDirection.receive,
+          status: TransferItemStatus.completed,
+          transferredBytes: file.size,
+          totalBytes: file.size,
+          speedBytesPerSecond: 0,
+          updatedAt: DateTime.now(),
+        );
         setState(() {
-          _transfers = [
-            TransferItem(
-              id: 'receive-${DateTime.now().microsecondsSinceEpoch}',
-              file: file.fileName,
-              peer: '局域网设备',
-              direction: TransferItemDirection.receive,
-              status: TransferItemStatus.completed,
-              transferredBytes: file.size,
-              totalBytes: file.size,
-              speedBytesPerSecond: 0,
-              updatedAt: DateTime.now(),
-            ),
-            ..._transfers,
-          ];
+          _transfers = [item, ..._transfers];
         });
+        unawaited(_recordFinishedTransfer(item));
         _showSnackBar('已接收 ${file.fileName}，保存到 ${file.path}');
       });
     } catch (error) {
@@ -138,6 +212,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
   Future<void> _handleIncomingTransferRequest(
     IncomingTransferRequest request,
   ) async {
+    // 这里是接收文件的“闸门”：根据设置决定自动接收、弹窗确认还是直接拒绝。
     if (!mounted) {
       _localServer.respondToRequest(request.id, accepted: false);
       return;
@@ -149,7 +224,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
       return;
     }
 
-    final trustedSource = _isTrustedSource(request.sourceIp);
+    final trustedSource = _isTrustedSource(request);
     if (_trustReceive && trustedSource) {
       _localServer.respondToRequest(request.id, accepted: true);
       _showSnackBar('已自动接收信任设备的文件：${request.fileName}');
@@ -171,6 +246,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
 
     bool? accepted;
     try {
+      // 接收请求来自 stream 回调，不一定有当前页面 context，所以使用全局 navigatorKey。
       accepted = await showDialog<bool>(
         context: dialogContext,
         barrierDismissible: false,
@@ -196,6 +272,14 @@ class _AirLinkAppState extends State<AirLinkApp> {
                 Text('来源：${request.sourceIp}'),
                 const SizedBox(height: 6),
                 Text('传输保护：${request.encrypted ? 'AES-GCM 端到端加密' : '授权令牌'}'),
+                if (request.sourceIdentityFingerprint != null) ...[
+                  const SizedBox(height: 6),
+                  Text('身份指纹：${request.sourceIdentityFingerprint}'),
+                ],
+                if (request.encrypted && !request.identityVerified) ...[
+                  const SizedBox(height: 6),
+                  const Text('身份签名：未验证'),
+                ],
               ],
             ),
             actions: [
@@ -205,7 +289,9 @@ class _AirLinkAppState extends State<AirLinkApp> {
               ),
               FilledButton(
                 onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('接收'),
+                child: Text(
+                  request.identityVerified && !trustedSource ? '接收并信任' : '接收',
+                ),
               ),
             ],
           );
@@ -218,6 +304,9 @@ class _AirLinkAppState extends State<AirLinkApp> {
     }
 
     _localServer.respondToRequest(request.id, accepted: accepted ?? false);
+    if (accepted == true && request.identityVerified && !trustedSource) {
+      await _trustIncomingDevice(request);
+    }
     if (!mounted) return;
     _showSnackBar(
       accepted == true
@@ -226,18 +315,69 @@ class _AirLinkAppState extends State<AirLinkApp> {
     );
   }
 
-  bool _isTrustedSource(String sourceIp) {
-    final normalizedSource = _normalizeIp(sourceIp);
-    return _devices.any((device) {
-      if (device.local) return false;
-      if (!device.trusted && !device.manual) return false;
-      return _normalizeIp(device.ip) == normalizedSource;
+  bool _isTrustedSource(IncomingTransferRequest request) {
+    if (!request.identityVerified) return false;
+    final sourcePublicKey = request.sourceIdentityPublicKey;
+    if (sourcePublicKey == null || sourcePublicKey.isEmpty) return false;
+    return _trustedIdentities.any((device) {
+      return device.publicKeyBase64 == sourcePublicKey ||
+          normalizeFingerprint(device.fingerprint) ==
+              normalizeFingerprint(request.sourceIdentityFingerprint ?? '');
     });
   }
 
-  String _normalizeIp(String value) {
-    if (value.startsWith('::ffff:')) return value.substring(7);
-    return value;
+  Future<void> _trustIncomingDevice(IncomingTransferRequest request) async {
+    final publicKey = request.sourceIdentityPublicKey;
+    final fingerprint = request.sourceIdentityFingerprint;
+    if (publicKey == null || publicKey.isEmpty || fingerprint == null) return;
+
+    // 只有签名验证通过的请求才会走到这里，保存后后续可自动识别为可信设备。
+    final trusted = TrustedDeviceIdentity(
+      deviceId: request.sourceDeviceId ?? 'airlink-peer-$fingerprint',
+      deviceName: request.sourceDeviceName ?? request.sourceIp,
+      publicKeyBase64: publicKey,
+      fingerprint: fingerprint,
+      trustedAt: DateTime.now(),
+      lastIp: request.sourceIp,
+    );
+    try {
+      await _identityStore.trustDevice(trusted);
+      final trustedDevices = await _identityStore.loadTrustedDevices();
+      if (!mounted) return;
+      setState(() {
+        _trustedIdentities = trustedDevices;
+        _devices = [
+          for (final device in _devices)
+            device.identityPublicKey == publicKey
+                ? device.copyWith(trusted: true)
+                : device,
+        ];
+      });
+    } catch (_) {
+      _showSnackBar('可信设备保存失败，请稍后重试');
+    }
+  }
+
+  Future<void> _untrustDevice(TrustedDeviceIdentity device) async {
+    try {
+      await _identityStore.untrustDevice(device.publicKeyBase64);
+      final trustedDevices = await _identityStore.loadTrustedDevices();
+      if (!mounted) return;
+      setState(() {
+        _trustedIdentities = trustedDevices;
+        _devices = [
+          for (final item in _devices)
+            item.identityPublicKey == device.publicKeyBase64 ||
+                    normalizeFingerprint(item.identityFingerprint ?? '') ==
+                        normalizeFingerprint(device.fingerprint)
+                ? item.copyWith(trusted: false)
+                : item,
+        ];
+      });
+      _showSnackBar('已移除可信设备 ${device.deviceName}');
+    } catch (_) {
+      _showSnackBar('移除可信设备失败，请稍后重试');
+    }
   }
 
   void _clearFinishedTransfers() {
@@ -247,6 +387,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
           .toList();
       _transferFilterIndex = 0;
     });
+    unawaited(_historyStore.clear().catchError((_) {}));
     _showSnackBar('已清理历史记录');
   }
 
@@ -260,6 +401,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
 
     final messenger = _scaffoldMessengerKey.currentState;
     if (messenger == null) {
+      // 应用刚启动时 ScaffoldMessenger 可能还没挂载，延迟到首帧后再展示提示。
       WidgetsBinding.instance.addPostFrameCallback((_) => show());
       return;
     }
@@ -295,7 +437,130 @@ class _AirLinkAppState extends State<AirLinkApp> {
     });
   }
 
+  Future<void> _loadSettingsAndStartServices() async {
+    try {
+      // 身份信息用于端到端加密和可信设备判断；加载失败不阻止基础局域网传输。
+      final identity = await _identityStore.loadOrCreate();
+      final trusted = await _identityStore.loadTrustedDevices();
+      if (!mounted) return;
+      setState(() {
+        _trustedIdentities = trusted;
+      });
+      _discovery.updateIdentity(identity);
+      _localServer.updateIdentity(identity);
+    } catch (_) {
+      // Identity improves E2EE trust, but LAN discovery can still start.
+    }
+
+    try {
+      // 设置要先同步给 discovery/server，避免广播旧设备名或保存到旧目录。
+      final settings = await _settingsStore.load();
+      if (!mounted) return;
+      setState(() {
+        _settings = settings;
+        _autoReceive = settings.autoReceive;
+        _askBeforeReceive = settings.askBeforeReceive;
+        _trustReceive = settings.trustReceive;
+        _encrypt = settings.encrypt;
+        _saveDirectory = settings.saveDirectory;
+      });
+      _discovery.updateDeviceName(settings.deviceName);
+      _localServer.updateDeviceName(settings.deviceName);
+      _localServer.updateSaveDirectory(settings.saveDirectory);
+    } catch (_) {
+      // Settings are optional; defaults are enough to keep LAN transfer usable.
+    }
+
+    if (!mounted) return;
+    await _startDiscovery();
+    await _startLocalServer();
+  }
+
+  void _saveSettings(AppSettings settings) {
+    _settings = settings;
+    unawaited(_settingsStore.save(settings).catchError((_) {}));
+  }
+
+  void _setAutoReceive(bool value) {
+    setState(() => _autoReceive = value);
+    _saveSettings(_settings.copyWith(autoReceive: value));
+  }
+
+  void _setAskBeforeReceive(bool value) {
+    setState(() => _askBeforeReceive = value);
+    _saveSettings(_settings.copyWith(askBeforeReceive: value));
+  }
+
+  void _setTrustReceive(bool value) {
+    setState(() => _trustReceive = value);
+    _saveSettings(_settings.copyWith(trustReceive: value));
+  }
+
+  void _setEncrypt(bool value) {
+    setState(() => _encrypt = value);
+    _saveSettings(_settings.copyWith(encrypt: value));
+  }
+
+  Future<void> _chooseSaveDirectory(BuildContext context) async {
+    final path = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: '选择接收文件保存位置',
+      initialDirectory: _saveDirectory,
+    );
+    final nextPath = path?.trim();
+    if (nextPath == null || nextPath.isEmpty || !mounted) return;
+
+    _localServer.updateSaveDirectory(nextPath);
+    setState(() => _saveDirectory = nextPath);
+    _saveSettings(_settings.copyWith(saveDirectory: nextPath));
+    _showSnackBar('保存路径已更新');
+  }
+
+  void _resetSaveDirectory() {
+    _localServer.updateSaveDirectory(null);
+    setState(() => _saveDirectory = null);
+    _saveSettings(_settings.copyWith(clearSaveDirectory: true));
+    _showSnackBar('已恢复默认保存路径');
+  }
+
+  Future<void> _showRenameDeviceDialog(BuildContext context) async {
+    final nextName = await showDialog<String>(
+      context: context,
+      builder: (_) => _RenameDeviceDialog(initialName: _localDevice.name),
+    );
+
+    if (nextName == null || !mounted) return;
+
+    _discovery.updateDeviceName(nextName);
+    _localServer.updateDeviceName(nextName);
+    _saveSettings(_settings.copyWith(deviceName: nextName));
+    setState(() {
+      _localDevice = _localDevice.copyWith(name: nextName);
+      _devices = _upsertDevice(_devices, _localDevice);
+    });
+    await _discovery.announceNow();
+    _showSnackBar('设备名称已更新为 $nextName');
+  }
+
+  Future<void> _loadTransferHistory() async {
+    try {
+      final records = await _historyStore.load();
+      if (!mounted) return;
+      setState(() {
+        // 保留当前运行中的任务，再把已持久化的历史记录接到后面。
+        final running = _transfers.where((item) => item.active).toList();
+        _transfers = [
+          ...running,
+          ...records.map(_transferItemFromHistoryRecord),
+        ];
+      });
+    } catch (_) {
+      // History is nice-to-have; a corrupt or unavailable history file should
+      // not stop device discovery or file transfer.
+    }
+  }
+
   Future<void> _startDiscovery() async {
+    // start() 返回一次本机快照，devices stream 后续持续推送附近设备变化。
     _deviceSubscription = _discovery.devices.listen(_mergeDiscoveredDevice);
     try {
       final snapshot = await _discovery.start();
@@ -315,6 +580,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
     try {
       final snapshot = await _discovery.refresh();
       _applyDiscoverySnapshot(snapshot);
+      // 主动广播一次，让同一局域网里的其他 AirLink 客户端也能尽快看到本机。
       await _discovery.announceNow();
     } catch (_) {
       if (!mounted) return;
@@ -415,6 +681,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
 
   void _applyDiscoverySnapshot(DiscoverySnapshot snapshot) {
     if (!mounted) return;
+    // snapshot 描述本机和当前网络，用它刷新“我的设备”和网络状态文案。
     final localDevice = _deviceFromSnapshot(snapshot);
     setState(() {
       _localDevice = localDevice;
@@ -427,16 +694,38 @@ class _AirLinkAppState extends State<AirLinkApp> {
 
   void _mergeDiscoveredDevice(DiscoveredDevice device) {
     if (!mounted) return;
+    // 发现服务已经过滤 AirLink 广播，这里只负责转换为 UI 模型并补上可信状态。
+    final next = _deviceFromDiscovery(device).copyWith(
+      trusted: _isTrustedIdentity(
+        device.identityPublicKey,
+        device.identityFingerprint,
+      ),
+    );
     setState(() {
-      _devices = _upsertDevice(_devices, _deviceFromDiscovery(device));
+      _devices = _upsertDevice(_devices, next);
+    });
+  }
+
+  bool _isTrustedIdentity(String? publicKey, String? fingerprint) {
+    if ((publicKey == null || publicKey.isEmpty) &&
+        (fingerprint == null || fingerprint.isEmpty)) {
+      return false;
+    }
+    final normalizedFingerprint = normalizeFingerprint(fingerprint ?? '');
+    return _trustedIdentities.any((device) {
+      return device.publicKeyBase64 == publicKey ||
+          (normalizedFingerprint.isNotEmpty &&
+              normalizeFingerprint(device.fingerprint) ==
+                  normalizedFingerprint);
     });
   }
 
   Future<void> _pickTransferFile() async {
-    final file = await _fileTransfer.pickFile();
-    if (file == null || !mounted) return;
+    final files = await _fileTransfer.pickFiles();
+    if (files.isEmpty || !mounted) return;
     setState(() {
-      _selectedFile = file;
+      _selectedFiles = files;
+      _selectedFile = files.first;
       _transferProgress = null;
       _transferStatus = 'ready';
       _transferError = null;
@@ -444,104 +733,137 @@ class _AirLinkAppState extends State<AirLinkApp> {
   }
 
   Future<void> _startSelectedTransfer() async {
-    var file = _selectedFile;
-    if (file == null) {
+    var files = _selectedFiles;
+    if (files.isEmpty) {
       await _pickTransferFile();
-      file = _selectedFile;
+      files = _selectedFiles;
     }
-    if (file == null || !mounted) return;
+    if (files.isEmpty || !mounted) return;
 
-    final taskId = 'send-${DateTime.now().microsecondsSinceEpoch}';
-    final startedAt = DateTime.now();
-    setState(() {
-      _flow = FlowPage.activeTransfer;
-      _tab = AirTab.transfers;
-      _activeTransferId = taskId;
-      _transferStatus = 'sending';
-      _transferError = null;
-      _transferProgress = TransferProgress(
-        sentBytes: 0,
-        totalBytes: file!.size,
-        speedBytesPerSecond: 0,
-      );
-      _transfers = [
-        TransferItem(
-          id: taskId,
-          file: file.name,
-          peer: _selectedDevice.name,
-          direction: TransferItemDirection.send,
-          status: TransferItemStatus.running,
-          transferredBytes: 0,
+    var completedCount = 0;
+    var failedCount = 0;
+    // 多文件发送采用串行队列：一个文件完成或失败后再处理下一个，UI 始终聚焦当前文件。
+    for (var index = 0; index < files.length; index++) {
+      if (!mounted) return;
+      final file = files[index];
+      final taskId = 'send-${DateTime.now().microsecondsSinceEpoch}-$index';
+      final startedAt = DateTime.now();
+      setState(() {
+        _flow = FlowPage.activeTransfer;
+        _tab = AirTab.transfers;
+        _selectedFile = file;
+        _activeTransferId = taskId;
+        _transferStatus = 'sending';
+        _transferError = null;
+        _transferProgress = TransferProgress(
+          sentBytes: 0,
           totalBytes: file.size,
           speedBytesPerSecond: 0,
-          updatedAt: startedAt,
-        ),
-        ..._transfers,
-      ];
-    });
-
-    try {
-      await _fileTransfer.sendFile(
-        file: file,
-        targetIp: _selectedDevice.ip,
-        targetPort: _selectedDevice.port,
-        encrypted: _encrypt,
-        onProgress: (progress) {
-          if (!mounted) return;
-          setState(() {
-            _transferProgress = progress;
-            _transfers = _updateTransfer(
-              _transfers,
-              taskId,
-              (item) => item.copyWith(
-                transferredBytes: progress.sentBytes,
-                totalBytes: progress.totalBytes,
-                speedBytesPerSecond: progress.speedBytesPerSecond,
-                updatedAt: DateTime.now(),
-              ),
-            );
-          });
-        },
-      );
-      if (!mounted) return;
-      setState(() {
-        _transferStatus = 'success';
-        _transferProgress = TransferProgress(
-          sentBytes: file!.size,
-          totalBytes: file.size,
-          speedBytesPerSecond: _transferProgress?.speedBytesPerSecond ?? 0,
         );
-        _transfers = _updateTransfer(
-          _transfers,
-          taskId,
-          (item) => item.copyWith(
-            status: TransferItemStatus.completed,
-            transferredBytes: file!.size,
+        _transfers = [
+          TransferItem(
+            id: taskId,
+            file: file.name,
+            peer: _selectedDevice.name,
+            direction: TransferItemDirection.send,
+            status: TransferItemStatus.running,
+            transferredBytes: 0,
+            totalBytes: file.size,
+            speedBytesPerSecond: 0,
+            updatedAt: startedAt,
+          ),
+          ..._transfers,
+        ];
+      });
+
+      try {
+        await _fileTransfer.sendFile(
+          file: file,
+          targetIp: _selectedDevice.ip,
+          targetPort: _selectedDevice.port,
+          encrypted: _encrypt,
+          targetIdentityPublicKey: _selectedDevice.identityPublicKey,
+          targetIdentityFingerprint: _selectedDevice.identityFingerprint,
+          onProgress: (progress) {
+            if (!mounted) return;
+            setState(() {
+              // 底层传回字节级进度，UI 列表和详情页共用同一份 TransferItem 状态。
+              _transferProgress = progress;
+              _transfers = _updateTransfer(
+                _transfers,
+                taskId,
+                (item) => item.copyWith(
+                  transferredBytes: progress.sentBytes,
+                  totalBytes: progress.totalBytes,
+                  speedBytesPerSecond: progress.speedBytesPerSecond,
+                  updatedAt: DateTime.now(),
+                ),
+              );
+            });
+          },
+        );
+        if (!mounted) return;
+        completedCount += 1;
+        final completedAt = DateTime.now();
+        late final TransferItem finishedItem;
+        setState(() {
+          _transferStatus = index == files.length - 1 ? 'success' : 'sending';
+          _transferProgress = TransferProgress(
+            sentBytes: file.size,
             totalBytes: file.size,
             speedBytesPerSecond: _transferProgress?.speedBytesPerSecond ?? 0,
-            updatedAt: DateTime.now(),
-          ),
-        );
-      });
-    } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _transferStatus = 'failed';
-        _transferError = error.toString();
-        _transfers = _updateTransfer(
-          _transfers,
-          taskId,
-          (item) => item.copyWith(
-            status: TransferItemStatus.failed,
-            error: error.toString(),
-            updatedAt: DateTime.now(),
-          ),
-        );
-      });
+          );
+          _transfers = _updateTransfer(
+            _transfers,
+            taskId,
+            (item) => item.copyWith(
+              status: TransferItemStatus.completed,
+              transferredBytes: file.size,
+              totalBytes: file.size,
+              speedBytesPerSecond: _transferProgress?.speedBytesPerSecond ?? 0,
+              updatedAt: completedAt,
+            ),
+          );
+          finishedItem = _transfers.firstWhere((item) => item.id == taskId);
+        });
+        unawaited(_recordFinishedTransfer(finishedItem));
+      } catch (error) {
+        if (!mounted) return;
+        failedCount += 1;
+        final failedAt = DateTime.now();
+        late final TransferItem failedItem;
+        setState(() {
+          _transferStatus = index == files.length - 1 ? 'failed' : 'sending';
+          _transferError = error.toString();
+          _transfers = _updateTransfer(
+            _transfers,
+            taskId,
+            (item) => item.copyWith(
+              status: TransferItemStatus.failed,
+              error: error.toString(),
+              updatedAt: failedAt,
+            ),
+          );
+          failedItem = _transfers.firstWhere((item) => item.id == taskId);
+        });
+        unawaited(_recordFinishedTransfer(failedItem));
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _transferStatus = failedCount == 0 ? 'success' : 'failed';
+      _transferError = failedCount == 0
+          ? null
+          : '$failedCount 个文件发送失败，$completedCount 个文件已完成';
+    });
+    if (files.length > 1) {
+      _showSnackBar('队列发送完成：成功 $completedCount，失败 $failedCount');
     }
   }
 
   List<DeviceItem> _visibleDevices() {
+    // 排序规则保证“本机 > 在线设备 > 离线/手动设备”，再按名称稳定排序。
     final devices = [..._devices]
       ..sort((a, b) {
         if (a.local != b.local) return a.local ? -1 : 1;
@@ -565,6 +887,14 @@ class _AirLinkAppState extends State<AirLinkApp> {
       scaffoldMessengerKey: _scaffoldMessengerKey,
       title: 'AirLink',
       debugShowCheckedModeBanner: false,
+      locale: const Locale('zh', 'CN'),
+      localizationsDelegates: const [
+        AirLinkLocalizations.delegate,
+        GlobalMaterialLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+      ],
+      supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
@@ -572,12 +902,17 @@ class _AirLinkAppState extends State<AirLinkApp> {
           brightness: Brightness.light,
           surface: Colors.white,
         ),
-        fontFamilyFallback: const [
-          'PingFang SC',
-          'Microsoft YaHei',
-          'Segoe UI',
-          'Arial',
-        ],
+        navigationBarTheme: NavigationBarThemeData(
+          labelTextStyle: WidgetStateProperty.resolveWith((states) {
+            return TextStyle(
+              color: states.contains(WidgetState.selected) ? _blue : _muted,
+              fontSize: 12,
+              fontWeight: states.contains(WidgetState.selected)
+                  ? FontWeight.w800
+                  : FontWeight.w600,
+            );
+          }),
+        ),
         scaffoldBackgroundColor: _surface,
         textTheme: const TextTheme(
           titleLarge: TextStyle(fontWeight: FontWeight.w800, color: _ink),
@@ -587,6 +922,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
       ),
       home: LayoutBuilder(
         builder: (context, constraints) {
+          // 用宽度断点切换桌面/移动布局，业务状态和回调保持同一套。
           final isDesktop = constraints.maxWidth >= 820;
           return isDesktop
               ? _DesktopShell(
@@ -596,6 +932,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
                   localDevice: _localDevice,
                   selectedDevice: _selectedDevice,
                   selectedFile: _selectedFile,
+                  selectedFiles: _selectedFiles,
                   transferProgress: _transferProgress,
                   transferStatus: _transferStatus,
                   transferError: _transferError,
@@ -609,6 +946,8 @@ class _AirLinkAppState extends State<AirLinkApp> {
                   askBeforeReceive: _askBeforeReceive,
                   trustReceive: _trustReceive,
                   encrypt: _encrypt,
+                  saveDirectory: _saveDirectory,
+                  trustedIdentities: _trustedIdentities,
                   onTabSelected: _openTab,
                   onSend: _openSend,
                   onSearchChanged: (value) {
@@ -625,18 +964,14 @@ class _AirLinkAppState extends State<AirLinkApp> {
                   },
                   onReceivePreview: _openReceive,
                   onBack: _goBack,
-                  onAutoReceiveChanged: (value) {
-                    setState(() => _autoReceive = value);
-                  },
-                  onAskBeforeReceiveChanged: (value) {
-                    setState(() => _askBeforeReceive = value);
-                  },
-                  onTrustReceiveChanged: (value) {
-                    setState(() => _trustReceive = value);
-                  },
-                  onEncryptChanged: (value) {
-                    setState(() => _encrypt = value);
-                  },
+                  onRenameDevice: _showRenameDeviceDialog,
+                  onChooseSaveDirectory: _chooseSaveDirectory,
+                  onResetSaveDirectory: _resetSaveDirectory,
+                  onUntrustDevice: _untrustDevice,
+                  onAutoReceiveChanged: _setAutoReceive,
+                  onAskBeforeReceiveChanged: _setAskBeforeReceive,
+                  onTrustReceiveChanged: _setTrustReceive,
+                  onEncryptChanged: _setEncrypt,
                   onClearHistory: _clearFinishedTransfers,
                 )
               : _MobileShell(
@@ -646,6 +981,7 @@ class _AirLinkAppState extends State<AirLinkApp> {
                   localDevice: _localDevice,
                   selectedDevice: _selectedDevice,
                   selectedFile: _selectedFile,
+                  selectedFiles: _selectedFiles,
                   transferProgress: _transferProgress,
                   transferStatus: _transferStatus,
                   transferError: _transferError,
@@ -659,6 +995,8 @@ class _AirLinkAppState extends State<AirLinkApp> {
                   askBeforeReceive: _askBeforeReceive,
                   trustReceive: _trustReceive,
                   encrypt: _encrypt,
+                  saveDirectory: _saveDirectory,
+                  trustedIdentities: _trustedIdentities,
                   onTabSelected: _openTab,
                   onSend: _openSend,
                   onSearchChanged: (value) {
@@ -675,18 +1013,14 @@ class _AirLinkAppState extends State<AirLinkApp> {
                   },
                   onReceivePreview: _openReceive,
                   onBack: _goBack,
-                  onAutoReceiveChanged: (value) {
-                    setState(() => _autoReceive = value);
-                  },
-                  onAskBeforeReceiveChanged: (value) {
-                    setState(() => _askBeforeReceive = value);
-                  },
-                  onTrustReceiveChanged: (value) {
-                    setState(() => _trustReceive = value);
-                  },
-                  onEncryptChanged: (value) {
-                    setState(() => _encrypt = value);
-                  },
+                  onRenameDevice: _showRenameDeviceDialog,
+                  onChooseSaveDirectory: _chooseSaveDirectory,
+                  onResetSaveDirectory: _resetSaveDirectory,
+                  onUntrustDevice: _untrustDevice,
+                  onAutoReceiveChanged: _setAutoReceive,
+                  onAskBeforeReceiveChanged: _setAskBeforeReceive,
+                  onTrustReceiveChanged: _setTrustReceive,
+                  onEncryptChanged: _setEncrypt,
                   onClearHistory: _clearFinishedTransfers,
                 );
         },
@@ -695,6 +1029,69 @@ class _AirLinkAppState extends State<AirLinkApp> {
   }
 }
 
+class _RenameDeviceDialog extends StatefulWidget {
+  const _RenameDeviceDialog({required this.initialName});
+
+  final String initialName;
+
+  @override
+  State<_RenameDeviceDialog> createState() => _RenameDeviceDialogState();
+}
+
+class _RenameDeviceDialogState extends State<_RenameDeviceDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('修改设备名称'),
+      content: Form(
+        key: _formKey,
+        child: TextFormField(
+          controller: _controller,
+          decoration: const InputDecoration(
+            labelText: '设备名称',
+            hintText: '例如：客厅 MacBook',
+          ),
+          validator: (value) {
+            final name = value?.trim() ?? '';
+            if (name.isEmpty) return '请输入设备名称';
+            if (name.length > 32) return '设备名称不能超过 32 个字符';
+            return null;
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            Navigator.of(context).pop(_controller.text.trim());
+          },
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+// 桌面端外壳：负责把应用居中放在一个固定最大宽度的窗口容器里。
 class _DesktopShell extends StatelessWidget {
   const _DesktopShell({
     required this.tab,
@@ -703,6 +1100,7 @@ class _DesktopShell extends StatelessWidget {
     required this.localDevice,
     required this.selectedDevice,
     required this.selectedFile,
+    required this.selectedFiles,
     required this.transferProgress,
     required this.transferStatus,
     required this.transferError,
@@ -716,6 +1114,8 @@ class _DesktopShell extends StatelessWidget {
     required this.askBeforeReceive,
     required this.trustReceive,
     required this.encrypt,
+    required this.saveDirectory,
+    required this.trustedIdentities,
     required this.onTabSelected,
     required this.onSend,
     required this.onSearchChanged,
@@ -728,6 +1128,10 @@ class _DesktopShell extends StatelessWidget {
     required this.onTransferFilterChanged,
     required this.onReceivePreview,
     required this.onBack,
+    required this.onRenameDevice,
+    required this.onChooseSaveDirectory,
+    required this.onResetSaveDirectory,
+    required this.onUntrustDevice,
     required this.onAutoReceiveChanged,
     required this.onAskBeforeReceiveChanged,
     required this.onTrustReceiveChanged,
@@ -741,6 +1145,7 @@ class _DesktopShell extends StatelessWidget {
   final DeviceItem localDevice;
   final DeviceItem selectedDevice;
   final SelectedTransferFile? selectedFile;
+  final List<SelectedTransferFile> selectedFiles;
   final TransferProgress? transferProgress;
   final String transferStatus;
   final String? transferError;
@@ -754,6 +1159,8 @@ class _DesktopShell extends StatelessWidget {
   final bool askBeforeReceive;
   final bool trustReceive;
   final bool encrypt;
+  final String? saveDirectory;
+  final List<TrustedDeviceIdentity> trustedIdentities;
   final ValueChanged<AirTab> onTabSelected;
   final ValueChanged<DeviceItem> onSend;
   final ValueChanged<String> onSearchChanged;
@@ -766,6 +1173,10 @@ class _DesktopShell extends StatelessWidget {
   final ValueChanged<int> onTransferFilterChanged;
   final VoidCallback onReceivePreview;
   final VoidCallback onBack;
+  final Future<void> Function(BuildContext) onRenameDevice;
+  final Future<void> Function(BuildContext) onChooseSaveDirectory;
+  final VoidCallback onResetSaveDirectory;
+  final ValueChanged<TrustedDeviceIdentity> onUntrustDevice;
   final ValueChanged<bool> onAutoReceiveChanged;
   final ValueChanged<bool> onAskBeforeReceiveChanged;
   final ValueChanged<bool> onTrustReceiveChanged;
@@ -796,6 +1207,7 @@ class _DesktopShell extends StatelessWidget {
                   localDevice: localDevice,
                   selectedDevice: selectedDevice,
                   selectedFile: selectedFile,
+                  selectedFiles: selectedFiles,
                   transferProgress: transferProgress,
                   transferStatus: transferStatus,
                   transferError: transferError,
@@ -809,6 +1221,8 @@ class _DesktopShell extends StatelessWidget {
                   askBeforeReceive: askBeforeReceive,
                   trustReceive: trustReceive,
                   encrypt: encrypt,
+                  saveDirectory: saveDirectory,
+                  trustedIdentities: trustedIdentities,
                   onTabSelected: onTabSelected,
                   onSend: onSend,
                   onSearchChanged: onSearchChanged,
@@ -821,6 +1235,10 @@ class _DesktopShell extends StatelessWidget {
                   onTransferFilterChanged: onTransferFilterChanged,
                   onReceivePreview: onReceivePreview,
                   onBack: onBack,
+                  onRenameDevice: onRenameDevice,
+                  onChooseSaveDirectory: onChooseSaveDirectory,
+                  onResetSaveDirectory: onResetSaveDirectory,
+                  onUntrustDevice: onUntrustDevice,
                   onAutoReceiveChanged: onAutoReceiveChanged,
                   onAskBeforeReceiveChanged: onAskBeforeReceiveChanged,
                   onTrustReceiveChanged: onTrustReceiveChanged,
@@ -836,6 +1254,7 @@ class _DesktopShell extends StatelessWidget {
   }
 }
 
+// 桌面端主体窗口：左侧是导航栏，右侧由 _MainContent 按 flow 切换页面。
 class _DesktopWindow extends StatelessWidget {
   const _DesktopWindow({
     required this.tab,
@@ -844,6 +1263,7 @@ class _DesktopWindow extends StatelessWidget {
     required this.localDevice,
     required this.selectedDevice,
     required this.selectedFile,
+    required this.selectedFiles,
     required this.transferProgress,
     required this.transferStatus,
     required this.transferError,
@@ -857,6 +1277,8 @@ class _DesktopWindow extends StatelessWidget {
     required this.askBeforeReceive,
     required this.trustReceive,
     required this.encrypt,
+    required this.saveDirectory,
+    required this.trustedIdentities,
     required this.onTabSelected,
     required this.onSend,
     required this.onSearchChanged,
@@ -869,6 +1291,10 @@ class _DesktopWindow extends StatelessWidget {
     required this.onTransferFilterChanged,
     required this.onReceivePreview,
     required this.onBack,
+    required this.onRenameDevice,
+    required this.onChooseSaveDirectory,
+    required this.onResetSaveDirectory,
+    required this.onUntrustDevice,
     required this.onAutoReceiveChanged,
     required this.onAskBeforeReceiveChanged,
     required this.onTrustReceiveChanged,
@@ -882,6 +1308,7 @@ class _DesktopWindow extends StatelessWidget {
   final DeviceItem localDevice;
   final DeviceItem selectedDevice;
   final SelectedTransferFile? selectedFile;
+  final List<SelectedTransferFile> selectedFiles;
   final TransferProgress? transferProgress;
   final String transferStatus;
   final String? transferError;
@@ -895,6 +1322,8 @@ class _DesktopWindow extends StatelessWidget {
   final bool askBeforeReceive;
   final bool trustReceive;
   final bool encrypt;
+  final String? saveDirectory;
+  final List<TrustedDeviceIdentity> trustedIdentities;
   final ValueChanged<AirTab> onTabSelected;
   final ValueChanged<DeviceItem> onSend;
   final ValueChanged<String> onSearchChanged;
@@ -907,6 +1336,10 @@ class _DesktopWindow extends StatelessWidget {
   final ValueChanged<int> onTransferFilterChanged;
   final VoidCallback onReceivePreview;
   final VoidCallback onBack;
+  final Future<void> Function(BuildContext) onRenameDevice;
+  final Future<void> Function(BuildContext) onChooseSaveDirectory;
+  final VoidCallback onResetSaveDirectory;
+  final ValueChanged<TrustedDeviceIdentity> onUntrustDevice;
   final ValueChanged<bool> onAutoReceiveChanged;
   final ValueChanged<bool> onAskBeforeReceiveChanged;
   final ValueChanged<bool> onTrustReceiveChanged;
@@ -944,6 +1377,7 @@ class _DesktopWindow extends StatelessWidget {
                   localDevice: localDevice,
                   selectedDevice: selectedDevice,
                   selectedFile: selectedFile,
+                  selectedFiles: selectedFiles,
                   transferProgress: transferProgress,
                   transferStatus: transferStatus,
                   transferError: transferError,
@@ -957,6 +1391,8 @@ class _DesktopWindow extends StatelessWidget {
                   askBeforeReceive: askBeforeReceive,
                   trustReceive: trustReceive,
                   encrypt: encrypt,
+                  saveDirectory: saveDirectory,
+                  trustedIdentities: trustedIdentities,
                   onSend: onSend,
                   onSearchChanged: onSearchChanged,
                   onRefreshDevices: onRefreshDevices,
@@ -968,6 +1404,10 @@ class _DesktopWindow extends StatelessWidget {
                   onTransferFilterChanged: onTransferFilterChanged,
                   onReceivePreview: onReceivePreview,
                   onBack: onBack,
+                  onRenameDevice: onRenameDevice,
+                  onChooseSaveDirectory: onChooseSaveDirectory,
+                  onResetSaveDirectory: onResetSaveDirectory,
+                  onUntrustDevice: onUntrustDevice,
                   onAutoReceiveChanged: onAutoReceiveChanged,
                   onAskBeforeReceiveChanged: onAskBeforeReceiveChanged,
                   onTrustReceiveChanged: onTrustReceiveChanged,
@@ -983,6 +1423,7 @@ class _DesktopWindow extends StatelessWidget {
   }
 }
 
+// 移动端外壳：主体内容占满屏幕，底部使用 Material NavigationBar。
 class _MobileShell extends StatelessWidget {
   const _MobileShell({
     required this.tab,
@@ -991,6 +1432,7 @@ class _MobileShell extends StatelessWidget {
     required this.localDevice,
     required this.selectedDevice,
     required this.selectedFile,
+    required this.selectedFiles,
     required this.transferProgress,
     required this.transferStatus,
     required this.transferError,
@@ -1004,6 +1446,8 @@ class _MobileShell extends StatelessWidget {
     required this.askBeforeReceive,
     required this.trustReceive,
     required this.encrypt,
+    required this.saveDirectory,
+    required this.trustedIdentities,
     required this.onTabSelected,
     required this.onSend,
     required this.onSearchChanged,
@@ -1016,6 +1460,10 @@ class _MobileShell extends StatelessWidget {
     required this.onTransferFilterChanged,
     required this.onReceivePreview,
     required this.onBack,
+    required this.onRenameDevice,
+    required this.onChooseSaveDirectory,
+    required this.onResetSaveDirectory,
+    required this.onUntrustDevice,
     required this.onAutoReceiveChanged,
     required this.onAskBeforeReceiveChanged,
     required this.onTrustReceiveChanged,
@@ -1029,6 +1477,7 @@ class _MobileShell extends StatelessWidget {
   final DeviceItem localDevice;
   final DeviceItem selectedDevice;
   final SelectedTransferFile? selectedFile;
+  final List<SelectedTransferFile> selectedFiles;
   final TransferProgress? transferProgress;
   final String transferStatus;
   final String? transferError;
@@ -1042,6 +1491,8 @@ class _MobileShell extends StatelessWidget {
   final bool askBeforeReceive;
   final bool trustReceive;
   final bool encrypt;
+  final String? saveDirectory;
+  final List<TrustedDeviceIdentity> trustedIdentities;
   final ValueChanged<AirTab> onTabSelected;
   final ValueChanged<DeviceItem> onSend;
   final ValueChanged<String> onSearchChanged;
@@ -1054,6 +1505,10 @@ class _MobileShell extends StatelessWidget {
   final ValueChanged<int> onTransferFilterChanged;
   final VoidCallback onReceivePreview;
   final VoidCallback onBack;
+  final Future<void> Function(BuildContext) onRenameDevice;
+  final Future<void> Function(BuildContext) onChooseSaveDirectory;
+  final VoidCallback onResetSaveDirectory;
+  final ValueChanged<TrustedDeviceIdentity> onUntrustDevice;
   final ValueChanged<bool> onAutoReceiveChanged;
   final ValueChanged<bool> onAskBeforeReceiveChanged;
   final ValueChanged<bool> onTrustReceiveChanged;
@@ -1083,6 +1538,7 @@ class _MobileShell extends StatelessWidget {
               localDevice: localDevice,
               selectedDevice: selectedDevice,
               selectedFile: selectedFile,
+              selectedFiles: selectedFiles,
               transferProgress: transferProgress,
               transferStatus: transferStatus,
               transferError: transferError,
@@ -1096,6 +1552,8 @@ class _MobileShell extends StatelessWidget {
               askBeforeReceive: askBeforeReceive,
               trustReceive: trustReceive,
               encrypt: encrypt,
+              saveDirectory: saveDirectory,
+              trustedIdentities: trustedIdentities,
               onSend: onSend,
               onSearchChanged: onSearchChanged,
               onRefreshDevices: onRefreshDevices,
@@ -1107,6 +1565,10 @@ class _MobileShell extends StatelessWidget {
               onTransferFilterChanged: onTransferFilterChanged,
               onReceivePreview: onReceivePreview,
               onBack: onBack,
+              onRenameDevice: onRenameDevice,
+              onChooseSaveDirectory: onChooseSaveDirectory,
+              onResetSaveDirectory: onResetSaveDirectory,
+              onUntrustDevice: onUntrustDevice,
               onAutoReceiveChanged: onAutoReceiveChanged,
               onAskBeforeReceiveChanged: onAskBeforeReceiveChanged,
               onTrustReceiveChanged: onTrustReceiveChanged,
@@ -1123,6 +1585,7 @@ class _MobileShell extends StatelessWidget {
   }
 }
 
+// 页面分发器：根据当前 tab 和 flow 选择要展示的具体页面组件。
 class _MainContent extends StatelessWidget {
   const _MainContent({
     required this.isDesktop,
@@ -1132,6 +1595,7 @@ class _MainContent extends StatelessWidget {
     required this.localDevice,
     required this.selectedDevice,
     required this.selectedFile,
+    required this.selectedFiles,
     required this.transferProgress,
     required this.transferStatus,
     required this.transferError,
@@ -1145,6 +1609,8 @@ class _MainContent extends StatelessWidget {
     required this.askBeforeReceive,
     required this.trustReceive,
     required this.encrypt,
+    required this.saveDirectory,
+    required this.trustedIdentities,
     required this.onSend,
     required this.onSearchChanged,
     required this.onRefreshDevices,
@@ -1156,6 +1622,10 @@ class _MainContent extends StatelessWidget {
     required this.onTransferFilterChanged,
     required this.onReceivePreview,
     required this.onBack,
+    required this.onRenameDevice,
+    required this.onChooseSaveDirectory,
+    required this.onResetSaveDirectory,
+    required this.onUntrustDevice,
     required this.onAutoReceiveChanged,
     required this.onAskBeforeReceiveChanged,
     required this.onTrustReceiveChanged,
@@ -1170,6 +1640,7 @@ class _MainContent extends StatelessWidget {
   final DeviceItem localDevice;
   final DeviceItem selectedDevice;
   final SelectedTransferFile? selectedFile;
+  final List<SelectedTransferFile> selectedFiles;
   final TransferProgress? transferProgress;
   final String transferStatus;
   final String? transferError;
@@ -1183,6 +1654,8 @@ class _MainContent extends StatelessWidget {
   final bool askBeforeReceive;
   final bool trustReceive;
   final bool encrypt;
+  final String? saveDirectory;
+  final List<TrustedDeviceIdentity> trustedIdentities;
   final ValueChanged<DeviceItem> onSend;
   final ValueChanged<String> onSearchChanged;
   final Future<void> Function() onRefreshDevices;
@@ -1194,6 +1667,10 @@ class _MainContent extends StatelessWidget {
   final ValueChanged<int> onTransferFilterChanged;
   final VoidCallback onReceivePreview;
   final VoidCallback onBack;
+  final Future<void> Function(BuildContext) onRenameDevice;
+  final Future<void> Function(BuildContext) onChooseSaveDirectory;
+  final VoidCallback onResetSaveDirectory;
+  final ValueChanged<TrustedDeviceIdentity> onUntrustDevice;
   final ValueChanged<bool> onAutoReceiveChanged;
   final ValueChanged<bool> onAskBeforeReceiveChanged;
   final ValueChanged<bool> onTrustReceiveChanged;
@@ -1206,7 +1683,7 @@ class _MainContent extends StatelessWidget {
       return _SendPage(
         isDesktop: isDesktop,
         device: selectedDevice,
-        selectedFile: selectedFile,
+        selectedFiles: selectedFiles,
         onBack: onBack,
         onPickFile: onPickFile,
         onStartTransfer: onStartFileTransfer,
@@ -1260,6 +1737,8 @@ class _MainContent extends StatelessWidget {
         askBeforeReceive: askBeforeReceive,
         trustReceive: trustReceive,
         encrypt: encrypt,
+        saveDirectory: saveDirectory,
+        trustedIdentities: trustedIdentities,
         hasHistory: transfers.any(
           (item) => item.status != TransferItemStatus.running,
         ),
@@ -1267,12 +1746,17 @@ class _MainContent extends StatelessWidget {
         onAskBeforeReceiveChanged: onAskBeforeReceiveChanged,
         onTrustReceiveChanged: onTrustReceiveChanged,
         onEncryptChanged: onEncryptChanged,
+        onRenameDevice: onRenameDevice,
+        onChooseSaveDirectory: onChooseSaveDirectory,
+        onResetSaveDirectory: onResetSaveDirectory,
+        onUntrustDevice: onUntrustDevice,
         onClearHistory: onClearHistory,
       ),
     };
   }
 }
 
+// 桌面端侧边栏和移动端底部导航都使用同一组 AirTab，避免两端页面不同步。
 class _DesktopSidebar extends StatelessWidget {
   const _DesktopSidebar({required this.tab, required this.onTabSelected});
 
@@ -1281,6 +1765,7 @@ class _DesktopSidebar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AirLinkLocalizations.of(context);
     return Container(
       width: 174,
       color: const Color(0xFFF8FAFD),
@@ -1300,28 +1785,28 @@ class _DesktopSidebar extends StatelessWidget {
             tab: AirTab.devices,
             current: tab,
             icon: Icons.devices_rounded,
-            label: '设备',
+            label: l10n.devicesTab,
             onTap: onTabSelected,
           ),
           _SideItem(
             tab: AirTab.transfers,
             current: tab,
             icon: Icons.swap_vert_rounded,
-            label: '传输',
+            label: l10n.transfersTab,
             onTap: onTabSelected,
           ),
           _SideItem(
             tab: AirTab.history,
             current: tab,
             icon: Icons.history_rounded,
-            label: '历史',
+            label: l10n.historyTab,
             onTap: onTabSelected,
           ),
           _SideItem(
             tab: AirTab.settings,
             current: tab,
             icon: Icons.settings_outlined,
-            label: '设置',
+            label: l10n.settingsTab,
             onTap: onTabSelected,
           ),
           const Spacer(),
@@ -1406,6 +1891,7 @@ class _MobileTabs extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AirLinkLocalizations.of(context);
     return NavigationBar(
       selectedIndex: tab.index,
       height: 72,
@@ -1413,32 +1899,33 @@ class _MobileTabs extends StatelessWidget {
       indicatorColor: const Color(0xFFEAF2FF),
       labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
       onDestinationSelected: (index) => onTabSelected(AirTab.values[index]),
-      destinations: const [
+      destinations: [
         NavigationDestination(
-          icon: Icon(Icons.devices_rounded),
-          selectedIcon: Icon(Icons.devices_rounded, color: _blue),
-          label: '设备',
+          icon: const Icon(Icons.devices_rounded),
+          selectedIcon: const Icon(Icons.devices_rounded, color: _blue),
+          label: l10n.devicesTab,
         ),
         NavigationDestination(
-          icon: Icon(Icons.swap_vert_rounded),
-          selectedIcon: Icon(Icons.swap_vert_rounded, color: _blue),
-          label: '传输',
+          icon: const Icon(Icons.swap_vert_rounded),
+          selectedIcon: const Icon(Icons.swap_vert_rounded, color: _blue),
+          label: l10n.transfersTab,
         ),
         NavigationDestination(
-          icon: Icon(Icons.history_rounded),
-          selectedIcon: Icon(Icons.history_rounded, color: _blue),
-          label: '历史',
+          icon: const Icon(Icons.history_rounded),
+          selectedIcon: const Icon(Icons.history_rounded, color: _blue),
+          label: l10n.historyTab,
         ),
         NavigationDestination(
-          icon: Icon(Icons.settings_outlined),
-          selectedIcon: Icon(Icons.settings, color: _blue),
-          label: '设置',
+          icon: const Icon(Icons.settings_outlined),
+          selectedIcon: const Icon(Icons.settings, color: _blue),
+          label: l10n.settingsTab,
         ),
       ],
     );
   }
 }
 
+// 设备页：展示本机、附近设备、搜索框、刷新和手动添加入口。
 class _DevicesPage extends StatelessWidget {
   const _DevicesPage({
     required this.isDesktop,
@@ -2287,11 +2774,17 @@ class _SettingsPage extends StatelessWidget {
     required this.askBeforeReceive,
     required this.trustReceive,
     required this.encrypt,
+    required this.saveDirectory,
+    required this.trustedIdentities,
     required this.hasHistory,
     required this.onAutoReceiveChanged,
     required this.onAskBeforeReceiveChanged,
     required this.onTrustReceiveChanged,
     required this.onEncryptChanged,
+    required this.onRenameDevice,
+    required this.onChooseSaveDirectory,
+    required this.onResetSaveDirectory,
+    required this.onUntrustDevice,
     required this.onClearHistory,
   });
 
@@ -2302,11 +2795,17 @@ class _SettingsPage extends StatelessWidget {
   final bool askBeforeReceive;
   final bool trustReceive;
   final bool encrypt;
+  final String? saveDirectory;
+  final List<TrustedDeviceIdentity> trustedIdentities;
   final bool hasHistory;
   final ValueChanged<bool> onAutoReceiveChanged;
   final ValueChanged<bool> onAskBeforeReceiveChanged;
   final ValueChanged<bool> onTrustReceiveChanged;
   final ValueChanged<bool> onEncryptChanged;
+  final Future<void> Function(BuildContext) onRenameDevice;
+  final Future<void> Function(BuildContext) onChooseSaveDirectory;
+  final VoidCallback onResetSaveDirectory;
+  final ValueChanged<TrustedDeviceIdentity> onUntrustDevice;
   final VoidCallback onClearHistory;
 
   @override
@@ -2335,12 +2834,29 @@ class _SettingsPage extends StatelessWidget {
               _SettingsSection(
                 title: '常规设置',
                 children: [
-                  _SettingTextRow(label: '设备名称', value: localDevice.name),
+                  _SettingTextRow(
+                    label: '设备名称',
+                    value: localDevice.name,
+                    actionLabel: '修改',
+                    onAction: () => onRenameDevice(context),
+                  ),
+                  if (localDevice.identityFingerprint != null)
+                    _SettingTextRow(
+                      label: '身份指纹',
+                      value: localDevice.identityFingerprint!,
+                    ),
                   _SettingTextRow(label: '本机 IP', value: localDevice.ip),
                   _SettingTextRow(label: '当前网络', value: networkLabel),
                   _SettingTextRow(
                     label: '保存路径',
-                    value: _savePathLabel(isDesktop),
+                    value: _savePathLabel(
+                      isDesktop: isDesktop,
+                      saveDirectory: saveDirectory,
+                    ),
+                    actionLabel: saveDirectory == null ? '修改' : '恢复默认',
+                    onAction: saveDirectory == null
+                        ? () => onChooseSaveDirectory(context)
+                        : onResetSaveDirectory,
                   ),
                 ],
               ),
@@ -2375,6 +2891,26 @@ class _SettingsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
               _SettingsSection(
+                title: '可信设备',
+                children: [
+                  _SettingTextRow(
+                    label: '已信任设备',
+                    value: '${trustedIdentities.length} 台',
+                  ),
+                  if (trustedIdentities.isEmpty)
+                    const _SettingTextRow(label: '设备列表', value: '暂无可信设备')
+                  else
+                    for (final device in trustedIdentities)
+                      _SettingTextRow(
+                        label: device.deviceName,
+                        value: _trustedDeviceMeta(device),
+                        actionLabel: '移除',
+                        onAction: () => onUntrustDevice(device),
+                      ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _SettingsSection(
                 title: '安全设置',
                 children: [
                   _SettingSwitchRow(
@@ -2399,7 +2935,7 @@ class _SettingsPage extends StatelessWidget {
               _SettingsSection(
                 title: '历史记录',
                 children: [
-                  _SettingTextRow(label: '保存历史', value: '本次运行内记录'),
+                  _SettingTextRow(label: '保存历史', value: '已持久保存'),
                   _SettingTextRow(
                     label: '清理历史记录',
                     value: hasHistory ? '可清理' : '暂无记录',
@@ -2431,7 +2967,7 @@ class _SendPage extends StatelessWidget {
   const _SendPage({
     required this.isDesktop,
     required this.device,
-    required this.selectedFile,
+    required this.selectedFiles,
     required this.onBack,
     required this.onPickFile,
     required this.onStartTransfer,
@@ -2439,7 +2975,7 @@ class _SendPage extends StatelessWidget {
 
   final bool isDesktop;
   final DeviceItem device;
-  final SelectedTransferFile? selectedFile;
+  final List<SelectedTransferFile> selectedFiles;
   final VoidCallback onBack;
   final Future<void> Function() onPickFile;
   final Future<void> Function() onStartTransfer;
@@ -2453,7 +2989,7 @@ class _SendPage extends StatelessWidget {
         const SizedBox(height: 24),
         const _SectionLabel('选择文件'),
         const SizedBox(height: 10),
-        _FileChoiceCard(file: selectedFile, onPickFile: onPickFile),
+        _FileChoiceCard(files: selectedFiles, onPickFile: onPickFile),
         const SizedBox(height: 24),
         const _SectionLabel('选择目标'),
         const SizedBox(height: 10),
@@ -2462,12 +2998,12 @@ class _SendPage extends StatelessWidget {
         const _SectionLabel('传输设置'),
         const SizedBox(height: 10),
         const _ActionRow(label: '传输模式', value: '快速传输'),
-        const _ActionRow(label: '同时传输数', value: '2'),
+        const _ActionRow(label: '队列策略', value: '按顺序逐个上传'),
         const Spacer(),
         SizedBox(
           width: double.infinity,
           child: FilledButton(
-            onPressed: selectedFile == null ? null : onStartTransfer,
+            onPressed: selectedFiles.isEmpty ? null : onStartTransfer,
             style: FilledButton.styleFrom(
               backgroundColor: _blue,
               foregroundColor: Colors.white,
@@ -3069,48 +3605,101 @@ class _SectionLabel extends StatelessWidget {
 }
 
 class _FileChoiceCard extends StatelessWidget {
-  const _FileChoiceCard({required this.file, required this.onPickFile});
+  const _FileChoiceCard({required this.files, required this.onPickFile});
 
-  final SelectedTransferFile? file;
+  final List<SelectedTransferFile> files;
   final Future<void> Function() onPickFile;
 
   @override
   Widget build(BuildContext context) {
+    final fileCount = files.length;
+    final firstFile = files.firstOrNull;
+    final totalBytes = files.fold<int>(0, (total, file) => total + file.size);
     return _Card(
       padding: const EdgeInsets.all(14),
       child: InkWell(
         onTap: onPickFile,
         borderRadius: BorderRadius.circular(10),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _FileIcon(file: file?.name ?? '选择文件', size: 42),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    file?.name ?? '点击选择要发送的文件',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: _ink,
-                      fontWeight: FontWeight.w800,
-                    ),
+            Row(
+              children: [
+                _FileIcon(file: firstFile?.name ?? '选择文件', size: 42),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        firstFile == null
+                            ? '点击选择要发送的文件'
+                            : fileCount == 1
+                            ? firstFile.name
+                            : '已选择 $fileCount 个文件',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: _ink,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        firstFile == null
+                            ? '支持选择多个文件，发送时按队列逐个上传'
+                            : '${formatBytes(totalBytes)} · 队列发送',
+                        style: const TextStyle(color: _muted),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    file?.displaySize ?? '支持任意单文件，发送时使用流式传输',
-                    style: const TextStyle(color: _muted),
+                ),
+                TextButton.icon(
+                  onPressed: onPickFile,
+                  icon: const Icon(Icons.folder_open_rounded, size: 18),
+                  label: Text(fileCount == 0 ? '选择' : '更换'),
+                ),
+              ],
+            ),
+            if (files.length > 1) ...[
+              const SizedBox(height: 12),
+              ...files.take(4).map((file) {
+                return Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.insert_drive_file_outlined,
+                        color: _muted,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          file.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: _ink, fontSize: 13),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        file.displaySize,
+                        style: const TextStyle(color: _muted, fontSize: 12),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-            TextButton.icon(
-              onPressed: onPickFile,
-              icon: const Icon(Icons.folder_open_rounded, size: 18),
-              label: Text(file == null ? '选择' : '更换'),
-            ),
+                );
+              }),
+              if (files.length > 4)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    '还有 ${files.length - 4} 个文件等待发送',
+                    style: const TextStyle(color: _muted, fontSize: 12),
+                  ),
+                ),
+            ],
           ],
         ),
       ),
@@ -3483,6 +4072,7 @@ class _Metric extends StatelessWidget {
   }
 }
 
+// 设备列表使用的 UI 模型。它是 discovery 层数据和手动添加数据的统一展示形态。
 class DeviceItem {
   const DeviceItem({
     required this.id,
@@ -3492,6 +4082,8 @@ class DeviceItem {
     required this.port,
     required this.color,
     required this.icon,
+    this.identityPublicKey,
+    this.identityFingerprint,
     this.local = false,
     this.trusted = false,
     this.manual = false,
@@ -3505,11 +4097,14 @@ class DeviceItem {
   final int port;
   final Color color;
   final IconData icon;
+  final String? identityPublicKey;
+  final String? identityFingerprint;
   final bool local;
   final bool trusted;
   final bool manual;
   final DateTime? lastSeen;
 
+  // 发现服务会持续刷新 lastSeen；超过 15 秒没见到就视为离线，手动设备默认显示在线。
   bool get isOnline =>
       local ||
       manual ||
@@ -3524,6 +4119,8 @@ class DeviceItem {
     int? port,
     Color? color,
     IconData? icon,
+    String? identityPublicKey,
+    String? identityFingerprint,
     bool? local,
     bool? trusted,
     bool? manual,
@@ -3537,6 +4134,8 @@ class DeviceItem {
       port: port ?? this.port,
       color: color ?? this.color,
       icon: icon ?? this.icon,
+      identityPublicKey: identityPublicKey ?? this.identityPublicKey,
+      identityFingerprint: identityFingerprint ?? this.identityFingerprint,
       local: local ?? this.local,
       trusted: trusted ?? this.trusted,
       manual: manual ?? this.manual,
@@ -3545,6 +4144,7 @@ class DeviceItem {
   }
 }
 
+// 传输列表使用的 UI 模型，同时承载进行中任务和历史记录的展示字段。
 class TransferItem {
   const TransferItem({
     required this.id,
@@ -3644,6 +4244,62 @@ class TransferItem {
   }
 }
 
+Future<void> _recordFinishedTransfer(TransferItem item) async {
+  if (item.active) return;
+  try {
+    await TransferHistoryStore().add(_historyRecordFromTransferItem(item));
+  } catch (_) {
+    // Persisted history should never interrupt the transfer flow.
+  }
+}
+
+// UI 模型和持久化模型分开，方便以后历史记录扩展字段而不影响页面状态。
+TransferHistoryRecord _historyRecordFromTransferItem(TransferItem item) {
+  return TransferHistoryRecord(
+    id: item.id,
+    fileName: item.file,
+    peer: item.peer,
+    direction: switch (item.direction) {
+      TransferItemDirection.send => TransferHistoryDirection.send,
+      TransferItemDirection.receive => TransferHistoryDirection.receive,
+    },
+    status: switch (item.status) {
+      TransferItemStatus.completed => TransferHistoryStatus.completed,
+      TransferItemStatus.failed => TransferHistoryStatus.failed,
+      TransferItemStatus.running => TransferHistoryStatus.failed,
+    },
+    transferredBytes: item.transferredBytes,
+    totalBytes: item.totalBytes,
+    updatedAt: item.updatedAt,
+    error: item.error,
+  );
+}
+
+TransferItem _transferItemFromHistoryRecord(TransferHistoryRecord record) {
+  final totalBytes = record.totalBytes <= 0
+      ? record.transferredBytes
+      : record.totalBytes;
+  return TransferItem(
+    id: record.id,
+    file: record.fileName,
+    peer: record.peer,
+    direction: switch (record.direction) {
+      TransferHistoryDirection.send => TransferItemDirection.send,
+      TransferHistoryDirection.receive => TransferItemDirection.receive,
+    },
+    status: switch (record.status) {
+      TransferHistoryStatus.completed => TransferItemStatus.completed,
+      TransferHistoryStatus.failed => TransferItemStatus.failed,
+    },
+    transferredBytes: record.transferredBytes,
+    totalBytes: totalBytes,
+    speedBytesPerSecond: 0,
+    updatedAt: record.updatedAt,
+    error: record.error,
+  );
+}
+
+// 本机发现快照转成设备卡片模型。
 DeviceItem _deviceFromSnapshot(DiscoverySnapshot snapshot) {
   final style = _deviceStyle(snapshot.localDeviceType);
   return DeviceItem(
@@ -3657,9 +4313,12 @@ DeviceItem _deviceFromSnapshot(DiscoverySnapshot snapshot) {
     local: true,
     trusted: true,
     lastSeen: DateTime.now(),
+    identityPublicKey: snapshot.identityPublicKey,
+    identityFingerprint: snapshot.identityFingerprint,
   );
 }
 
+// 远端发现结果转成设备卡片模型。
 DeviceItem _deviceFromDiscovery(DiscoveredDevice device) {
   final style = _deviceStyle(device.deviceType);
   return DeviceItem(
@@ -3673,10 +4332,13 @@ DeviceItem _deviceFromDiscovery(DiscoveredDevice device) {
     trusted: device.trusted,
     manual: device.manual,
     lastSeen: device.lastSeen,
+    identityPublicKey: device.identityPublicKey,
+    identityFingerprint: device.identityFingerprint,
   );
 }
 
 List<DeviceItem> _upsertDevice(List<DeviceItem> devices, DeviceItem next) {
+  // 同一台设备可能通过设备 id 或 ip:port 被重复发现，这里统一做合并。
   final index = devices.indexWhere((device) {
     if (device.local && next.local) return true;
     if (device.id == next.id) return true;
@@ -3692,7 +4354,10 @@ List<DeviceItem> _upsertDevice(List<DeviceItem> devices, DeviceItem next) {
     port: next.port,
     color: next.color,
     icon: next.icon,
+    identityPublicKey: next.identityPublicKey,
+    identityFingerprint: next.identityFingerprint,
     local: next.local,
+    // trusted/manual 一旦由用户确认，不因为后续广播缺少字段而丢失。
     trusted: next.trusted || updated[index].trusted,
     manual: next.manual || updated[index].manual,
     lastSeen: next.lastSeen,
@@ -3705,6 +4370,7 @@ List<TransferItem> _updateTransfer(
   String id,
   TransferItem Function(TransferItem item) update,
 ) {
+  // 保持列表不可变更新，方便 Flutter 识别状态变化并重建相关组件。
   return [for (final item in transfers) item.id == id ? update(item) : item];
 }
 
@@ -3712,6 +4378,7 @@ List<TransferItem> _filteredTransfers(
   List<TransferItem> transfers,
   int selectedIndex,
 ) {
+  // 传输页包含进行中和已结束任务；历史页只看结束任务。
   final sorted = [...transfers]
     ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
   return switch (selectedIndex) {
@@ -3796,8 +4463,19 @@ String _historyTimeLabel(DateTime time) {
   return '${local.month}/${local.day} $clock';
 }
 
-String _savePathLabel(bool isDesktop) {
-  return isDesktop ? 'Downloads / AirLink' : 'Download / AirLink';
+String _savePathLabel({
+  required bool isDesktop,
+  required String? saveDirectory,
+}) {
+  final custom = saveDirectory?.trim();
+  if (custom != null && custom.isNotEmpty) return custom;
+  return isDesktop ? 'Downloads / AirLink' : '应用目录 / AirLink';
+}
+
+String _trustedDeviceMeta(TrustedDeviceIdentity device) {
+  final ip = device.lastIp?.trim();
+  if (ip != null && ip.isNotEmpty) return '$ip · ${device.fingerprint}';
+  return device.fingerprint;
 }
 
 String _receivePolicyLabel({

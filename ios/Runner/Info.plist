@@ -26,6 +26,10 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>AirLink 需要访问本地网络来发现附近设备并传输文件。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_airlink._tcp</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

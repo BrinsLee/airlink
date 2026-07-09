@@ -8,6 +8,8 @@ class DiscoveredDevice {
     required this.ip,
     required this.port,
     required this.lastSeen,
+    this.identityPublicKey,
+    this.identityFingerprint,
     this.trusted = false,
     this.manual = false,
   });
@@ -18,6 +20,8 @@ class DiscoveredDevice {
   final String ip;
   final int port;
   final DateTime lastSeen;
+  final String? identityPublicKey;
+  final String? identityFingerprint;
   final bool trusted;
   final bool manual;
 
@@ -30,6 +34,8 @@ class DiscoveredDevice {
     String? ip,
     int? port,
     DateTime? lastSeen,
+    String? identityPublicKey,
+    String? identityFingerprint,
     bool? trusted,
     bool? manual,
   }) {
@@ -40,6 +46,8 @@ class DiscoveredDevice {
       ip: ip ?? this.ip,
       port: port ?? this.port,
       lastSeen: lastSeen ?? this.lastSeen,
+      identityPublicKey: identityPublicKey ?? this.identityPublicKey,
+      identityFingerprint: identityFingerprint ?? this.identityFingerprint,
       trusted: trusted ?? this.trusted,
       manual: manual ?? this.manual,
     );
@@ -54,6 +62,8 @@ class DiscoverySnapshot {
     required this.localIp,
     required this.networkLabel,
     required this.supported,
+    this.identityPublicKey,
+    this.identityFingerprint,
   });
 
   final String localDeviceId;
@@ -62,4 +72,6 @@ class DiscoverySnapshot {
   final String localIp;
   final String networkLabel;
   final bool supported;
+  final String? identityPublicKey;
+  final String? identityFingerprint;
 }

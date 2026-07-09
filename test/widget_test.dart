@@ -26,6 +26,7 @@ void main() {
     expect(find.text('开始发送'), findsOneWidget);
 
     expect(find.text('点击选择要发送的文件'), findsOneWidget);
+    expect(find.text('按顺序逐个上传'), findsOneWidget);
     expect(find.text('开始发送'), findsOneWidget);
   });
 
@@ -111,10 +112,19 @@ void main() {
     expect(find.text('设备名称'), findsOneWidget);
     expect(find.text('本机 IP'), findsOneWidget);
     expect(find.text('保存路径'), findsOneWidget);
-    expect(find.text('Download / AirLink'), findsOneWidget);
+    expect(find.text('应用目录 / AirLink'), findsOneWidget);
     expect(find.text('允许接收文件'), findsOneWidget);
     expect(find.text('接收文件时询问我'), findsOneWidget);
     expect(find.text('信任设备自动接收'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('可信设备'),
+      120,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pump();
+    expect(find.text('可信设备'), findsOneWidget);
+    expect(find.text('暂无可信设备'), findsOneWidget);
 
     await tester.scrollUntilVisible(
       find.text('使用授权令牌'),
@@ -125,6 +135,23 @@ void main() {
 
     expect(find.text('使用授权令牌'), findsOneWidget);
     expect(find.text('端到端加密'), findsOneWidget);
+  });
+
+  testWidgets('settings page can rename the local device', (tester) async {
+    await tester.pumpWidget(const AirLinkApp());
+    await tester.pump();
+
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(OutlinedButton, '修改').first);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextFormField), '书房 Mac');
+    await tester.tap(find.widgetWithText(FilledButton, '保存'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('书房 Mac'), findsWidgets);
   });
 }
 
